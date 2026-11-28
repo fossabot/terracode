@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 
 // Fixture layout (created in beforeAll):
 //   base/
@@ -5886,4 +5888,152 @@ describe('terminal (/api/terminal/*)', () => {
     expect(gone).toBe(true) // a SIGHUP-ignoring child must not outlive shutdown
     fs.rmSync(path.join(root, '.term-hup-child.pid'), { force: true })
   })
+})
+
+describe('terminal cleanup before server exit (isolated process)', () => {
+  // These spawn a real `node server.cjs` with its own temp root and port, then
+  // send SIGTERM — proving the process does not exit until the SIGHUP→SIGKILL
+  // escalation has reaped children that ignore SIGHUP. The in-process tests
+  // above exercise stopTerminals() directly; only a real signal handler plus
+  // process.exit can prove cleanup completes before the interpreter goes away.
+
+  const repoRoot = path.dirname(new URL(import.meta.url).pathname)
+
+  const freePort = () => new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port
+      srv.close(() => resolve(p))
+    })
+  })
+
+  async function startServer() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'terracode-shutdown-'))
+    const port = await freePort()
+    const child = spawn(process.execPath, [path.join(repoRoot, 'server.cjs')], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        BASE_DIR: dir,
+        TF_CODE_CRED_DIR: path.join(dir, 'credentials'),
+        WATCH_FILES: '0',
+        TFENV_DISABLE: '1',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        TERMINAL_VIEWER_TIMEOUT_MS: '60000' // sessions must outlive the test setup
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let log = ''
+    child.stderr.on('data', d => { log += d })
+    const url = `http://127.0.0.1:${port}`
+    const deadline = Date.now() + 15_000
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('test server exited early: ' + log)
+      try {
+        const res = await fetch(`${url}/api/terminal/status`)
+        if (res.ok) return { child, dir, url }
+      } catch {
+        // not listening yet
+      }
+      await new Promise(r => setTimeout(r, 100))
+    }
+    child.kill('SIGKILL')
+    throw new Error('test server did not become ready: ' + log)
+  }
+
+  async function spawnHupChild(url, token, dir) {
+    const createdRes = await fetch(`${url}/api/terminal/sessions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TerraCode-Token': token }, body: JSON.stringify({ path: dir })
+    })
+    expect(createdRes.status).toBe(201)
+    const created = await createdRes.json()
+    // A subshell that ignores SIGHUP and idles: SIGHUP alone cannot kill it, so
+    // its death proves the SIGKILL escalation ran. (sleep 30 keeps it alive well
+    // past the assertion window if cleanup failed — no natural expiry false pass.)
+    const inputRes = await fetch(`${url}/api/terminal/sessions/${created.id}/input`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TerraCode-Token': token }, body: JSON.stringify({ data: `(trap '' HUP; sleep 30) & echo $! > ${dir}/.hup-child.pid\n` })
+    })
+    expect(inputRes.status).toBe(200)
+    await waitForMarker(path.join(dir, '.hup-child.pid'))
+    const pid = Number(fs.readFileSync(path.join(dir, '.hup-child.pid'), 'utf-8').trim())
+    expect(pid).toBeGreaterThan(0) // the marker held a real pid
+    return { id: created.id, pid }
+  }
+
+  async function assertGone(pid) {
+    let gone = false
+    for (let i = 0; i < 100 && !gone; i++) {
+      try {
+        process.kill(pid, 0)
+      } catch (err) {
+        if (err.code === 'ESRCH') gone = true // only ESRCH proves the child is gone
+        else throw err
+      }
+      if (!gone) await new Promise(r => setTimeout(r, 100))
+    }
+    expect(gone).toBe(true)
+  }
+
+  async function stopAndExpectExit(child) {
+    child.kill('SIGTERM')
+    const [code] = await once(child, 'exit')
+    expect(code).toBe(143) // the SIGTERM handler ran and exited cleanly after cleanup
+  }
+
+  it('reaps a SIGHUP-ignoring child of an exited shell before exiting', async () => {
+    const srv = await startServer()
+    let pid = 0
+    try {
+      const token = (await (await fetch(`${srv.url}/api/terminal/token`)).json()).token
+      const session = await spawnHupChild(srv.url, token, srv.dir)
+      pid = session.pid
+
+      // Let the shell exit on its own; the child keeps running in the same session.
+      const inputRes = await fetch(`${srv.url}/api/terminal/sessions/${session.id}/input`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TerraCode-Token': token }, body: JSON.stringify({ data: 'exit\n' })
+      })
+      expect(inputRes.status).toBe(200)
+      const exited = await waitForSessionState(srv, token, session.id, 'exited')
+      expect(exited).toBe(true)
+
+      await stopAndExpectExit(srv.child) // must not exit before the escalation completes
+      await assertGone(pid) // cleanup completed before server exit
+    } finally {
+      if (srv.child.exitCode === null && srv.child.signalCode === null) srv.child.kill('SIGKILL')
+      fs.rmSync(srv.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reaps a SIGHUP-ignoring child when shutdown follows an immediate close', async () => {
+    const srv = await startServer()
+    let pid = 0
+    try {
+      const token = (await (await fetch(`${srv.url}/api/terminal/token`)).json()).token
+      const session = await spawnHupChild(srv.url, token, srv.dir)
+      pid = session.pid
+
+      // Close and shut down back-to-back: the escalation scheduled by close is
+      // still in flight when SIGTERM arrives.
+      const closed = await fetch(`${srv.url}/api/terminal/sessions/${session.id}/close`, { method: 'POST', headers: { 'X-TerraCode-Token': token } })
+      expect(closed.status).toBe(200)
+      await stopAndExpectExit(srv.child)
+      await assertGone(pid) // the in-flight escalation must have completed before exit
+    } finally {
+      if (srv.child.exitCode === null && srv.child.signalCode === null) srv.child.kill('SIGKILL')
+      fs.rmSync(srv.dir, { recursive: true, force: true })
+    }
+  })
+
+  async function waitForSessionState(srv, token, id, state) {
+    for (let i = 0; i < 100; i++) {
+      const res = await fetch(`${srv.url}/api/terminal/sessions`, { headers: { 'X-TerraCode-Token': token } })
+      const body = await res.json()
+      const found = body.sessions.find(x => x.id === id)
+      if (found && found.state === state) return true
+      await new Promise(r => setTimeout(r, 100))
+    }
+    return false
+  }
 })

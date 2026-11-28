@@ -191,43 +191,47 @@ const KILL_GRACE_MS = 2_000;
 // hangup), then SIGKILL after a short grace period. Covers orphans left behind
 // by earlier incarnations of a restarted session too. (Theoretical pid reuse
 // between death and teardown is accepted, as in real terminal emulators.)
-// Resolves once the SIGKILL escalation has been sent; keepAlive holds the event
-// loop open until then so an exiting process cannot skip it.
-function terminatePids(record, { keepAlive = false } = {}) {
+// The escalation promise is stored on the record so a later close/shutdown can
+// await the SAME one instead of getting an already-resolved promise for pids
+// that were consumed earlier. The timer stays ref'd: once scheduled, the
+// escalation must complete even if nothing else keeps the process alive — an
+// early exit would skip the SIGKILL pass and leak children that ignore SIGHUP.
+function terminatePids(record) {
   const pids = record.pids;
   record.pids = [];
-  if (pids.length === 0) return Promise.resolve();
+  if (pids.length === 0) return record.cleanup ?? Promise.resolve();
   for (const pid of pids) signalSession(pid, 'SIGHUP');
-  return new Promise(resolve => {
-    const t = setTimeout(() => {
+  const escalation = new Promise(resolve => {
+    setTimeout(() => {
       for (const pid of pids) signalSession(pid, 'SIGKILL');
       resolve();
     }, KILL_GRACE_MS);
-    if (!keepAlive) t.unref();
   });
+  record.cleanup = record.cleanup ? Promise.all([record.cleanup, escalation]) : escalation;
+  return record.cleanup;
 }
 
 // Terminate the live shell (and all previous incarnations' groups) and make
 // sure the record is finalized even in pathological cases, so no timers,
 // viewers or buffers outlive the close request. Resolves with the kill
 // escalation's completion.
-function killShell(record, opts = {}) {
+function killShell(record) {
   const pty = record.pty;
-  if (!pty || !pty.pid) return Promise.resolve();
+  if (!pty || !pty.pid) return record.cleanup ?? Promise.resolve();
   record.pty = null; // no further output events from here on
   try {
     pty.kill();
   } catch {
     // already gone
   }
-  const escalation = terminatePids(record, opts);
+  const cleanup = terminatePids(record);
   setTimeout(() => {
     if (record.state === 'starting' || record.state === 'running') {
       releaseRecord(record, 'closed', { closeReason: record.closeReason ?? 'user' });
       endViewers(record, { type: 'closed', reason: record.closeReason ?? 'user' });
     }
   }, 5_000).unref();
-  return escalation;
+  return cleanup;
 }
 
 function clearTimers(record) {
@@ -271,18 +275,21 @@ function endViewers(record, frame) {
 }
 
 // Resolves once this session's teardown (including the kill escalation) is done.
-function closeSession(record, reason, opts = {}) {
-  if (record.state === 'closed') return Promise.resolve();
+// A shell that already exited on its own still leaves pids behind for orphaned
+// children, and a second close/shutdown reuses the stored escalation instead of
+// racing it — so shutdown always waits until the SIGKILL pass has completed.
+function closeSession(record, reason) {
+  if (record.state === 'closed') return record.cleanup ?? Promise.resolve();
   record.closeReason = reason;
   const hadShell = record.pty !== null && (record.state === 'starting' || record.state === 'running');
   endViewers(record, { type: 'closed', reason });
   if (hadShell) {
     record.closing = true; // the exit event finalizes this as 'closed', not 'exited'
-    return killShell(record, opts);
+    return killShell(record);
   }
-  terminatePids(record, opts); // no live shell, but earlier incarnations may have orphans
+  terminatePids(record); // no live shell, but earlier incarnations may have orphans
   releaseRecord(record, 'closed');
-  return Promise.resolve();
+  return record.cleanup ?? Promise.resolve();
 }
 
 // Spawn a shell for a record that is in 'starting' or being restarted.
@@ -557,6 +564,7 @@ function createTerminalApi(app, { resolveSafe, respondResolve, port, allowedOrig
       closeReason: null,
       pty: null,
       pids: [],
+      cleanup: null, // in-flight or completed kill escalation (see terminatePids)
       viewers: new Set(),
       buffer: [],
       bufferBytes: 0,
@@ -753,11 +761,12 @@ function createTerminalApi(app, { resolveSafe, respondResolve, port, allowedOrig
 
 // Application shutdown (server stop / pilot exit): terminate every session so
 // no shell outlives the TerraCode process. Resolves only after each session's
-// SIGHUP→SIGKILL escalation has completed — keepAlive timers hold the event
-// loop open until then, so a caller that awaits this and exits is guaranteed
-// not to skip the SIGKILL pass (children that ignore SIGHUP still die).
+// SIGHUP→SIGKILL escalation has completed — including escalations scheduled by
+// an earlier close or a natural exit, which are reused from the record — so a
+// caller that awaits this and exits is guaranteed not to skip the SIGKILL pass
+// (children that ignore SIGHUP still die).
 async function stopAllTerminalSessions() {
-  await Promise.all([...sessions.values()].map(record => closeSession(record, 'shutdown', { keepAlive: true })));
+  await Promise.all([...sessions.values()].map(record => closeSession(record, 'shutdown')));
 }
 
 // Test-only: drop the cached node-pty load result so both availability branches
