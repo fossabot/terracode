@@ -11,6 +11,24 @@
   --shadow:
     rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
 
+  /* ANSI palette for terraform console output (light theme). */
+  --ansi-black: #57606a;
+  --ansi-red: #cf222e;
+  --ansi-green: #1a7f37;
+  --ansi-yellow: #9a6700;
+  --ansi-blue: #0969da;
+  --ansi-magenta: #8250df;
+  --ansi-cyan: #1b7c83;
+  --ansi-white: #24292f;
+  --ansi-bright-black: #6e7781;
+  --ansi-bright-red: #a40e26;
+  --ansi-bright-green: #116329;
+  --ansi-bright-yellow: #7d4e00;
+  --ansi-bright-blue: #0550ae;
+  --ansi-bright-magenta: #6639ba;
+  --ansi-bright-cyan: #155862;
+  --ansi-bright-white: #24292f;
+
   --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
   --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
   --mono: ui-monospace, Consolas, monospace;
@@ -46,6 +64,24 @@
     --social-bg: rgba(47, 48, 58, 0.5);
     --shadow:
       rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+
+    /* ANSI palette for terraform console output (dark theme). */
+    --ansi-black: #8b949e;
+    --ansi-red: #f85149;
+    --ansi-green: #3fb950;
+    --ansi-yellow: #d29922;
+    --ansi-blue: #58a6ff;
+    --ansi-magenta: #bc8cff;
+    --ansi-cyan: #39c5cf;
+    --ansi-white: #e6edf3;
+    --ansi-bright-black: #adbac7;
+    --ansi-bright-red: #ff7b72;
+    --ansi-bright-green: #56d364;
+    --ansi-bright-yellow: #e3b341;
+    --ansi-bright-blue: #79c0ff;
+    --ansi-bright-magenta: #d2a8ff;
+    --ansi-bright-cyan: #56d4dd;
+    --ansi-bright-white: #f0f6fc;
   }
 
   :root:not(.theme-light) #social .button-icon {
@@ -67,6 +103,24 @@
   --social-bg: rgba(47, 48, 58, 0.5);
   --shadow:
     rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+
+  /* ANSI palette for terraform console output (dark theme). */
+  --ansi-black: #8b949e;
+  --ansi-red: #f85149;
+  --ansi-green: #3fb950;
+  --ansi-yellow: #d29922;
+  --ansi-blue: #58a6ff;
+  --ansi-magenta: #bc8cff;
+  --ansi-cyan: #39c5cf;
+  --ansi-white: #e6edf3;
+  --ansi-bright-black: #adbac7;
+  --ansi-bright-red: #ff7b72;
+  --ansi-bright-green: #56d364;
+  --ansi-bright-yellow: #e3b341;
+  --ansi-bright-blue: #79c0ff;
+  --ansi-bright-magenta: #d2a8ff;
+  --ansi-bright-cyan: #56d4dd;
+  --ansi-bright-white: #f0f6fc;
 
   color-scheme: dark;
 }

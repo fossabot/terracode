@@ -857,6 +857,7 @@ function App() {
               requestedRoot={tfProjectDir}
               onEntryRenamed={handleEntryRenamed}
               onEntryDeleted={handleEntryDeleted}
+              onRefresh={() => setTreeBump(k => k + 1)}
               externalRefresh={treeBump}
               onGitContext={handleGitContext}
             />

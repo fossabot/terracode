@@ -2,12 +2,11 @@
 // text (drift badge + cost section). Kept out of the component so they can be
 // unit-tested without rendering.
 
+import { stripAnsi } from './ansi'
 import type { TfCostResult } from './api'
 
 const NO_CONFIG_RE = /no configuration files/i
 export const INFRACOST_KEY_RE = /INFRACOST_API_KEY/i
-// Built from the escape code point so no control character appears in source.
-const ANSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
 const MAX_DETAIL_CHARS = 1200
 
 export type DriftOutcome = {
@@ -28,7 +27,8 @@ export function driftOutcome(res: {
   if (res.drifted === true) return { status: 'drifted' }
   if (res.timedOut) return { status: 'error', message: 'timed out' }
   const code = res.exitCode ?? '?'
-  if (NO_CONFIG_RE.test(res.output)) {
+  // Stripped: colored output can carry escape codes inside the phrase.
+  if (NO_CONFIG_RE.test(stripAnsi(res.output))) {
     return { status: 'error', message: 'no Terraform configuration in this folder yet' }
   }
   return { status: 'error', message: `plan exited with code ${code}` }
@@ -40,7 +40,7 @@ export function driftOutcome(res: {
 export function costFailureDetail(result: TfCostResult): string {
   if (result.totalMonthlyCost !== null) return ''
   const notes = [...result.errors, ...result.warnings].join('\n')
-  const raw = (result.output ?? '').replace(ANSI_RE, '').trim()
+  const raw = stripAnsi(result.output ?? '').trim()
   const text = [notes, raw].filter(Boolean).join('\n\n')
   return text.length > MAX_DETAIL_CHARS ? `${text.slice(0, MAX_DETAIL_CHARS)}…` : text
 }

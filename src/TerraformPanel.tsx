@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
+import { renderAnsiToHtml, stripAnsi } from './ansi'
 import CloudLogin from './CloudLogin'
 import PlanGraph from './PlanGraph'
 import RegistryPanel from './RegistryPanel'
@@ -223,6 +224,14 @@ function logStatusText(result: TfRunResult): { ok: boolean; text: string } {
 
 type ConsoleEntry = { expr: string; output: string; ok: boolean }
 
+// Memoized ANSI-rendered <pre>: the panel re-renders on every streamed chunk,
+// so cache the rendered HTML per text value instead of re-running the SGR
+// state machine over unchanged entries.
+const AnsiPre = memo(function AnsiPre({ text, className }: { text: string; className?: string }) {
+  const html = useMemo(() => renderAnsiToHtml(text), [text])
+  return <pre className={className} dangerouslySetInnerHTML={{ __html: html }} />
+})
+
 const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplied, logOpen = false, onToggleLog, onOpenLog, findAvailable = false, findActive = false, onToggleFind, onToggleTerminal }: TerraformPanelProps): ReactElement => {
   const [running, setRunning] = useState<TfCommand | null>(null)
   const [result, setResult] = useState<TfRunResult | null>(null)
@@ -239,7 +248,29 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
   // Live command output for the Log view (accumulated SSE chunks). Shown
   // verbatim — exactly what terraform prints to a shell.
   const [logText, setLogText] = useState('')
+  // Streamed chunks are buffered and flushed ~20x/sec so the ANSI re-render of
+  // the full log runs a few times per second instead of once per SSE event.
+  const logBufferRef = useRef('')
+  const logFlushTimerRef = useRef<number | null>(null)
   const logRef = useRef<HTMLElement | null>(null)
+
+  function flushLogBuffer() {
+    if (logFlushTimerRef.current !== null) {
+      window.clearTimeout(logFlushTimerRef.current)
+      logFlushTimerRef.current = null
+    }
+    const pending = logBufferRef.current
+    if (pending === '') return
+    logBufferRef.current = ''
+    setLogText(prev => prev + pending)
+  }
+
+  function appendLogChunk(text: string) {
+    logBufferRef.current += text
+    if (logFlushTimerRef.current === null) {
+      logFlushTimerRef.current = window.setTimeout(flushLogBuffer, 50)
+    }
+  }
 
   // Keep the live log pinned to the bottom while new output arrives.
   useEffect(() => {
@@ -252,6 +283,14 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
   useEffect(
     () => () => {
       if (versionTimerRef.current !== null) window.clearTimeout(versionTimerRef.current)
+    },
+    [],
+  )
+
+  // Drop a pending log flush when the panel goes away.
+  useEffect(
+    () => () => {
+      if (logFlushTimerRef.current !== null) window.clearTimeout(logFlushTimerRef.current)
     },
     [],
   )
@@ -368,10 +407,11 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
     setInstallError('')
     try {
       const res = await installTfVersion(version)
-      if (res.timedOut || (res.exitCode !== null && res.exitCode !== 0)) {
-        setInstallError(
-          `Install of ${version} failed${res.timedOut ? ' (timed out)' : ''}: ${res.output.slice(-300)}`,
-        )
+        if (res.timedOut || (res.exitCode !== null && res.exitCode !== 0)) {
+          // Stripped first so escape codes cannot eat part of the tail window.
+          setInstallError(
+            `Install of ${version} failed${res.timedOut ? ' (timed out)' : ''}: ${stripAnsi(res.output).slice(-300)}`,
+          )
       } else {
         refreshVersions()
       }
@@ -642,6 +682,11 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
     }
     setVersionDismissed(false)
     setLogText('')
+    logBufferRef.current = ''
+    if (logFlushTimerRef.current !== null) {
+      window.clearTimeout(logFlushTimerRef.current)
+      logFlushTimerRef.current = null
+    }
     // Open the Log view so output streams in real time, like a terminal.
     onOpenLog?.()
     try {
@@ -650,9 +695,16 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
           command,
           dirPath,
           {
-            onChunk: text => setLogText(prev => prev + text),
-            onDone: r => resolve(r),
-            onError: msg => reject(new Error(msg))
+            onChunk: text => appendLogChunk(text),
+            // Flush the buffer so the final log is complete before the result lands.
+            onDone: r => {
+              flushLogBuffer()
+              resolve(r)
+            },
+            onError: msg => {
+              flushLogBuffer()
+              reject(new Error(msg))
+            }
           },
           effectiveOpts,
         )
@@ -823,6 +875,21 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
       : ''
 
   const logStatus = !running && result !== null ? logStatusText(result) : null
+
+  // Log view content: the streamed output (ANSI-rendered in the JSX below) or
+  // a placeholder while nothing has run yet.
+  const logViewText =
+    logText !== ''
+      ? logText
+      : running !== null
+        ? 'Waiting for terraform output…'
+        : result === null
+          ? '(no command run yet — press Init, Format, Validate or Plan above)'
+          : ''
+
+  // Memoized: re-rendering the whole accumulated log on every unrelated panel
+  // update would be O(log size) work per render.
+  const logViewHtml = useMemo(() => renderAnsiToHtml(logViewText), [logViewText])
 
   const currentWorkspace = workspaces?.find(w => w.current)?.name ?? ''
 
@@ -1194,7 +1261,8 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
           {consoleHistory.map((h, i) => (
             <div key={`${i}:${h.expr}`} className="tf-console-entry">
               <code>{h.expr}</code>
-              <pre className={`tf-console-out${h.ok ? '' : ' error'}`}>{h.output || '(no output)'}</pre>
+              {/* Same ANSI rendering as the log view (errors arrive colored). */}
+              <AnsiPre text={h.output || '(no output)'} className={`tf-console-out${h.ok ? '' : ' error'}`} />
             </div>
           ))}
         </div>
@@ -1308,23 +1376,20 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
           {logStatus !== null && (
             <p className={`tf-status ${logStatus.ok ? 'ok' : 'error'}`}>{logStatus.text}</p>
           )}
-          {result !== null && 'output' in result && /No valid credential sources found|failed to refresh cached credentials/i.test(result.output) && (
+          {/* Stripped: escape codes can sit inside the phrase in colored output. */}
+          {result !== null && 'output' in result && /No valid credential sources found|failed to refresh cached credentials/i.test(stripAnsi(result.output)) && (
             <p className="tf-status error">AWS credentials are unavailable. Check your local credential chain or open Login and authenticate AWS; unlocking the store alone does not start a cloud session.</p>
           )}
+          {/* ANSI-rendered: terraform's colors show exactly as in a terminal.
+              renderAnsiToHtml HTML-escapes every character of the output, so
+              only our own span wrappers reach the DOM — never executable HTML. */}
           <pre
             ref={el => {
               logRef.current = el
             }}
             className="tf-output tf-live-log"
-          >
-            {logText !== ''
-              ? logText
-              : running !== null
-                ? 'Waiting for terraform output…'
-                : result === null
-                  ? '(no command run yet — press Init, Format, Validate or Plan above)'
-                  : ''}
-          </pre>
+            dangerouslySetInnerHTML={{ __html: logViewHtml }}
+          />
           {!running && result !== null && (
             <div className="tf-toolbar tf-actions">
               {result.command === 'plan' && result.exitCode === 0 && !result.timedOut && planHasChanges(result.summary) && (

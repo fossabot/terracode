@@ -8,6 +8,13 @@ import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 
+// Strip ANSI escape sequences (same pattern as the server's stripAnsi) so
+// phrase assertions match what a terminal displays — the fake terraform emits
+// recorded colored output and the server returns it verbatim. Built from code
+// points so no control character appears in source (lint).
+const stripAnsi = (s) =>
+  s.replace(new RegExp(`${'\u001b'}(?:\\[[0-9;?]*[ -/]*[\\x40-\\x7e]|\\][^${'\u001b'}\u0007]*(?:\u0007|${'\u001b'}\\\\)|[@-Z\\\\-_])`, 'g'), '')
+
 // Fixture layout (created in beforeAll):
 //   base/
 //     outside.txt          <- exists OUTSIDE the allowed root
@@ -22,15 +29,21 @@ import { once } from 'node:events'
 //       link-dir -> ..                   (directory symlink escaping the root)
 
 // Fake terraform binary so the /api/tf/run tests never depend on a real
-// installation. All commands emit text-mode output, exactly like a shell. fmt
-// strips trailing whitespace from .tf files (and prints the changed ones),
-// validate greps for an INVALID marker, plan sleeps briefly and sleeps much
-// longer when a .slow-plan marker file is present. Lifecycle commands:
-// init/output/state/apply are static fixtures; mutating invocations are
-// recorded in .init-log / .apply-log (args verbatim) so tests can assert the
-// fixed server-side arguments. plan prints per-resource header lines (skipped
-// when a .plan-nochanges marker exists), and -out=<file> touches that file
-// like a real saved execution plan.
+// installation. All commands emit text-mode output, exactly like a shell —
+// including ANSI color: the fixtures below are recorded from a real
+// `terraform` 1.4.0 run (green additions, red removals/errors, yellow
+// in-place updates, bold headers, dim separators), so the server's parsing
+// and the UI's rendering are exercised against authentic styling. fmt strips
+// trailing whitespace from .tf files (and prints the changed ones), validate
+// greps for an INVALID marker, plan sleeps briefly and sleeps much longer when
+// a .slow-plan marker file is present. Lifecycle commands: init/output/state/
+// apply are static fixtures; mutating invocations are recorded in .init-log /
+// .apply-log (args verbatim) so tests can assert the fixed server-side
+// arguments. plan prints per-resource header lines (skipped when a
+// .plan-nochanges marker exists), and -out=<file> touches that file like a
+// real saved execution plan. A .plan-split-ansi marker makes plan emit an SGR
+// sequence split across two writes (with a pause between) so the stream is
+// provably chunked inside an escape sequence.
 const FAKE_TERRAFORM_SCRIPT = `#!/bin/bash
 # Record any injected cloud-credential env vars (empty file when none).
 env | grep -E '^(AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_REGION|ARM_CLIENT_ID|ARM_CLIENT_SECRET|ARM_TENANT_ID|ARM_SUBSCRIPTION_ID|AZURE_CLIENT_ID|AZURE_CLIENT_SECRET|AZURE_TENANT_ID|AZURE_SUBSCRIPTION_ID|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT)=' > "\${PWD}/.cred-env" 2>/dev/null || true
@@ -39,6 +52,15 @@ env | grep -E '^(AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_R
 if [ -n "$GOOGLE_APPLICATION_CREDENTIALS" ] && [ -f "$GOOGLE_APPLICATION_CREDENTIALS" ]; then
   cat "$GOOGLE_APPLICATION_CREDENTIALS" > "\${PWD}/.gcp-key-snapshot"
 fi
+# ANSI styling, recorded from real terraform text-mode output.
+ESC=$(printf '\\033')
+R="\${ESC}[31m"   # red: removals, errors
+G="\${ESC}[32m"   # green: additions, success
+Y="\${ESC}[33m"   # yellow: in-place updates
+B="\${ESC}[1m"    # bold: headers, "Plan:"
+D="\${ESC}[90m"   # bright black (dim): separators, hidden-element notes
+Z="\${ESC}[0m"    # reset
+Q='"'             # a double-quote char for fixture lines that embed quotes
 case "$1" in
   fmt)
     find . -name '*.tf' -not -path './.git/*' -type f | while IFS= read -r f; do
@@ -51,15 +73,16 @@ case "$1" in
     ;;
   validate)
     if grep -rq 'INVALID' --include='*.tf' .; then
-      printf '%s\n' '╷' '│ Error: Invalid reference' '│' '│   with resource "bad" "x",' '╵'
+      # Recorded error box: red border, bold red "Error:" + title.
+      printf '%s\\n' "\${R}╷\${Z}\${Z}" "\${R}│\${Z} \${Z}\${B}\${R}Error: \${Z}\${Z}\${B}Invalid reference\${Z}" "\${R}│\${Z} \${Z}" "\${R}│\${Z} \${Z}\${Z}with bad.x,\${Z}" "\${R}╵\${Z}\${Z}"
       exit 1
     fi
-    echo 'Success! The configuration is valid.'
+    printf '%s\\n' "\${G}\${B}Success!\${Z} The configuration is valid." "\${Z}"
     exit 0
     ;;
   init)
     printf '%s\\n' "$*" > .init-log
-    echo 'Terraform has been successfully initialized!'
+    printf '%s\\n' "\${Z}\${B}\${G}Terraform has been successfully initialized!\${Z}"
     exit 0
     ;;
   output)
@@ -81,7 +104,8 @@ case "$1" in
         exit 0
         ;;
       show)
-        printf '%s\\n' "Resource address: \${4:-}"
+        # Args are state show <address> (no -no-color anymore).
+        printf '%s\\n' "Resource address: \${3:-}"
         exit 0
         ;;
       mv)
@@ -115,24 +139,58 @@ case "$1" in
         -out=*) touch "\${a#-out=}" ;;
       esac
     done
+    # Split-sequence fixture: emit an SGR reset across two writes (with a pause)
+    # so the stream is provably chunked inside an escape sequence. The first
+    # write ends with ESC[0 — no final 'm' yet; it arrives in the second write.
+    if [ -f .plan-split-ansi ]; then
+      printf '%s' "\${B}  # aws_instance.web\${ESC}[0"
+      sleep 0.2
+      printf '%s\\n' "m will be created"
+      # Also split a multi-byte UTF-8 character (─ = E2 94 80) across two
+      # writes so the streaming decoder must carry partial sequences over.
+      printf '\\342\\224'
+      sleep 0.1
+      printf '\\200\n'
+      printf '%s\\n' "\${B}Plan:\${Z} 1 to add, 0 to change, 0 to destroy."
+      exit 0
+    fi
     sleep 0.5
     echo 'Terraform used the selected providers to generate the following execution plan.'
     changes=0
     if [ "$destroy" = "1" ]; then
-      echo 'Plan: 0 to add, 0 to change, 1 to destroy.'
+      printf '%s\\n' "\${B}Plan:\${Z} 0 to add, 0 to change, 1 to destroy."
     elif [ -f .plan-nochanges ]; then
       echo 'No changes. Your infrastructure matches the configuration.'
     elif [ -f .plan-spaces ]; then
       changes=1
-      echo '  # aws_instance.one will be created'
-      echo '  # aws_instance.many["blue team"] will be created'
-      echo 'Plan: 2 to add, 0 to change, 0 to destroy.'
+      printf '%s\\n' \
+        "\${B}  # aws_instance.one\${Z} will be created" \
+        "\${B}  # aws_instance.many[\${Q}blue team\${Q}]\${Z} will be created" \
+        "\${B}Plan:\${Z} 2 to add, 0 to change, 0 to destroy."
     else
       changes=1
-      echo '  # aws_instance.web will be created'
-      echo '  # aws_s3_bucket.logs will be updated in-place'
-      echo '  # aws_iam_role.old must be replaced'
-      echo 'Plan: 2 to add, 1 to change, 1 to destroy.'
+      printf '%s\\n' \
+        "Terraform will perform the following actions:" \
+        "" \
+        "\${B}  # aws_instance.web\${Z} will be created" \
+        "\${Z}  \${G}+\${Z}\${Z} resource \${Q}aws_instance\${Q} \${Q}web\${Q} {" \
+        "      \${G}+\${Z}\${Z} ami           = (known after apply)" \
+        "    }" \
+        "" \
+        "\${B}  # aws_s3_bucket.logs\${Z} will be updated in-place" \
+        "\${Z}  \${Y}~\${Z}\${Z} resource \${Q}aws_s3_bucket\${Q} \${Q}logs\${Q} {" \
+        "      \${Y}~\${Z}\${Z} tags = { " \
+        "          \${Y}~\${Z}\${Z} \${Q}env\${Q} = \${Q}dev\${Q} \${Y}->\${Z}\${Z} \${Q}prod\${Q}" \
+        "        }" \
+        "    }" \
+        "" \
+        "\${B}  # aws_iam_role.old\${Z} must be \${B}\${R}replaced\${Z}" \
+        "\${Z}\${R}-\${Z}/\${G}+\${Z}\${Z} resource \${Q}aws_iam_role\${Q} \${Q}old\${Q} {" \
+        "    }" \
+        "" \
+        "\${B}Plan:\${Z} 2 to add, 1 to change, 1 to destroy." \
+        "\${Z}\${D}" \
+        "$(printf '─%.0s' {1..48})\${Z}"
     fi
     if [ "$detailed" = "1" ] && [ "$changes" = "1" ]; then exit 2; fi
     exit 0
@@ -206,9 +264,14 @@ DOT
       exit 1
     fi
     printf '%s\\n' "$*" > .show-log
-    echo 'Terraform will perform the following actions:'
-    echo '  # aws_instance.web will be created'
-    echo 'Plan: 1 to add, 0 to change, 0 to destroy.'
+    printf '%s\\n' \
+      "Terraform will perform the following actions:" \
+      "" \
+      "\${B}  # aws_instance.web\${Z} will be created" \
+      "\${Z}  \${G}+\${Z}\${Z} resource \${Q}aws_instance\${Q} \${Q}web\${Q} {" \
+      "    }" \
+      "" \
+      "\${B}Plan:\${Z} 1 to add, 0 to change, 0 to destroy."
     exit 0
     ;;
   import)
@@ -1635,7 +1698,9 @@ describe('POST /api/tf/run', () => {
     const res = await request(app).post('/api/tf/run').send({ command: 'validate', path: dir })
     expect(res.status).toBe(200)
     expect(res.body.exitCode).toBe(0)
-    expect(res.body.output).toContain('Success! The configuration is valid.')
+    // Colored output is returned verbatim; the phrase reads cleanly stripped.
+    expect(res.body.output).toContain('\u001b[32m')
+    expect(stripAnsi(res.body.output)).toContain('Success! The configuration is valid.')
   })
 
   it('validate reports a failing exit code and error output for an invalid configuration', async () => {
@@ -1654,7 +1719,8 @@ describe('POST /api/tf/run', () => {
     expect(res.status).toBe(200)
     expect(res.body.exitCode).toBe(0)
     expect(res.body.timedOut).toBe(false)
-    expect(res.body.output).toContain('Plan: 2 to add')
+    // "Plan:" is bold in the recorded fixture, so assert on the stripped text.
+    expect(stripAnsi(res.body.output)).toContain('Plan: 2 to add')
   })
 
   it('rejects a concurrent run for the same directory with 409', async () => {
@@ -1807,7 +1873,7 @@ describe('POST /api/tf/run (lifecycle)', () => {
     expect(res.status).toBe(200)
     expect(res.body.exitCode).toBe(0)
     expect(res.body.output).toContain('successfully initialized')
-    expect(fs.readFileSync(path.join(dir, '.init-log'), 'utf-8').trim()).toBe('init -input=false -no-color')
+    expect(fs.readFileSync(path.join(dir, '.init-log'), 'utf-8').trim()).toBe('init -input=false')
   })
 
   it('plan parses the text output into a per-action summary', async () => {
@@ -1816,11 +1882,16 @@ describe('POST /api/tf/run (lifecycle)', () => {
     const res = await request(app).post('/api/tf/run').send({ command: 'plan', path: dir })
     expect(res.status).toBe(200)
     expect(res.body.exitCode).toBe(0)
-    // Counted from the per-resource header lines (create / update / replace).
+    // Counted from the per-resource header lines (create / update / replace) —
+    // parsed from the ANSI-stripped copy of this colored output.
     expect(res.body.summary).toEqual({ add: 1, update: 1, replace: 1, destroy: 0 })
-    // The raw shell output is returned verbatim.
-    expect(res.body.output).toContain('# aws_instance.web will be created')
-    expect(res.body.output).toContain('Plan: 2 to add, 1 to change, 1 to destroy.')
+    // The raw shell output is returned verbatim, colors included (green +,
+    // yellow ~, red -, bold headers); stripped it reads like a terminal.
+    expect(res.body.output).toContain('\u001b[32m')
+    expect(res.body.output).toContain('\u001b[33m')
+    expect(res.body.output).toContain('\u001b[31m')
+    expect(stripAnsi(res.body.output)).toContain('# aws_instance.web will be created')
+    expect(stripAnsi(res.body.output)).toContain('Plan: 2 to add, 1 to change, 1 to destroy.')
   })
 
   it('plan reports a zero summary when nothing changes', async () => {
@@ -1870,7 +1941,7 @@ describe('POST /api/tf/run (lifecycle)', () => {
     expect(res.body.exitCode).toBe(0)
     expect(res.body.output).toContain('env = "prod"')
     expect(res.body.output).toContain('(sensitive value)')
-    expect(fs.readFileSync(path.join(dir, '.output-args'), 'utf-8').trim()).toBe('output -no-color')
+    expect(fs.readFileSync(path.join(dir, '.output-args'), 'utf-8').trim()).toBe('output')
     expect(res.body.output).not.toContain('hidden-value')
   })
 
@@ -1918,7 +1989,7 @@ describe('POST /api/tf/run (lifecycle)', () => {
     expect(res.status).toBe(200)
     expect(res.body.exitCode).toBe(0)
     expect(res.body.output).toContain('Apply complete')
-    expect(fs.readFileSync(path.join(dir, '.apply-log'), 'utf-8').trim()).toBe('apply -input=false -no-color tf.plan')
+    expect(fs.readFileSync(path.join(dir, '.apply-log'), 'utf-8').trim()).toBe('apply -input=false tf.plan')
   })
 
   // A fresh project with main.tf and a saved plan from plan-file.
@@ -2215,7 +2286,7 @@ describe('POST /api/tf/run (new commands)', () => {
     expect(res.status).toBe(200)
     expect(res.body.version).toBe('1.9.8')
     expect(res.body.platform).toBe('linux_amd64')
-    expect(fs.readFileSync(path.join(dir, '.version-args'), 'utf-8').trim()).toBe('version -no-color')
+    expect(fs.readFileSync(path.join(dir, '.version-args'), 'utf-8').trim()).toBe('version')
   })
 
   it('init-upgrade runs init with -upgrade and appends backend-config pairs', async () => {
@@ -2234,7 +2305,7 @@ describe('POST /api/tf/run (new commands)', () => {
     expect(res.status).toBe(200)
     expect(res.body.exitCode).toBe(0)
     expect(fs.readFileSync(path.join(dir, '.init-log'), 'utf-8').trim()).toBe(
-      'init -input=false -no-color -upgrade -backend-config=bucket=my-bucket -backend-config=region=us-east-1'
+      'init -input=false -upgrade -backend-config=bucket=my-bucket -backend-config=region=us-east-1'
     )
   })
 
@@ -2261,7 +2332,7 @@ describe('POST /api/tf/run (new commands)', () => {
     const res = await request(app).post('/api/tf/run').send({ command: 'show-plan', path: dir })
     expect(res.status).toBe(200)
     expect(res.body.exitCode).toBe(0)
-    expect(fs.readFileSync(path.join(dir, '.show-log'), 'utf-8').trim()).toBe('show -no-color tf.plan')
+    expect(fs.readFileSync(path.join(dir, '.show-log'), 'utf-8').trim()).toBe('show tf.plan')
     expect(res.body.output).toContain('will be created')
   })
 
@@ -2273,7 +2344,7 @@ describe('POST /api/tf/run (new commands)', () => {
     expect(res.body.exitCode).toBe(0)
     expect(fs.existsSync(path.join(dir, 'tf.plan'))).toBe(true)
     expect(fs.readFileSync(path.join(dir, '.plan-args'), 'utf-8').trim()).toMatch(
-      /^plan -input=false -no-color -destroy -out=.*[\\/]\.terracode-plan-[^\\/]+[\\/]tf\.plan$/
+      /^plan -input=false -destroy -out=.*[\\/]\.terracode-plan-[^\\/]+[\\/]tf\.plan$/
     )
     expect(res.body.output).toContain('1 to destroy')
   })
@@ -2288,7 +2359,7 @@ describe('POST /api/tf/run (new commands)', () => {
     expect(res.body.exitCode).toBe(0)
     expect(res.body.address).toBe('aws_s3_bucket.logs')
     expect(fs.readFileSync(path.join(dir, '.import-log'), 'utf-8').trim()).toBe(
-      'import -input=false -no-color aws_s3_bucket.logs my-bucket-id'
+      'import -input=false aws_s3_bucket.logs my-bucket-id'
     )
   })
 
@@ -2302,7 +2373,7 @@ describe('POST /api/tf/run (new commands)', () => {
     expect(res.body.srcAddress).toBe('aws_instance.web')
     expect(res.body.destAddress).toBe('aws_instance.web2')
     expect(fs.readFileSync(path.join(dir, '.state-mv-log'), 'utf-8').trim()).toBe(
-      'state mv -no-color aws_instance.web aws_instance.web2'
+      'state mv aws_instance.web aws_instance.web2'
     )
   })
 
@@ -2315,7 +2386,7 @@ describe('POST /api/tf/run (new commands)', () => {
     expect(res.status).toBe(200)
     expect(res.body.address).toBe('aws_instance.web')
     expect(fs.readFileSync(path.join(dir, '.state-rm-log'), 'utf-8').trim()).toBe(
-      'state rm -input=false -no-color -force aws_instance.web'
+      'state rm -input=false -force aws_instance.web'
     )
   })
 
@@ -2346,7 +2417,7 @@ describe('POST /api/tf/run (new commands)', () => {
     expect(selected.status).toBe(200)
     expect(selected.body.name).toBe('prod')
     // The fake overwrites the log per run; only the last invocation is recorded.
-    expect(fs.readFileSync(path.join(dir, '.ws-log'), 'utf-8').trim()).toBe('workspace select -no-color prod')
+    expect(fs.readFileSync(path.join(dir, '.ws-log'), 'utf-8').trim()).toBe('workspace select prod')
   })
 
   it.each(['', 'a b', '../escape', 'name;rm -rf /', 'x'.repeat(256)])(
@@ -2400,7 +2471,7 @@ describe('POST /api/tf/run (new commands)', () => {
     const ok = await request(app).post('/api/tf/run').send({ command: 'plan', path: dir, varFile: 'prod.tfvars' })
     expect(ok.status).toBe(200)
     expect(fs.readFileSync(path.join(dir, '.plan-args'), 'utf-8').trim()).toMatch(
-      /^plan -input=false -no-color -var-file=prod\.tfvars -out=.+\/plan$/
+      /^plan -input=false -var-file=prod\.tfvars -out=.+\/plan$/
     )
 
     const missing = await request(app).post('/api/tf/run').send({ command: 'plan', path: dir, varFile: 'nope.tfvars' })
@@ -2455,6 +2526,40 @@ describe('POST /api/tf/run (new commands)', () => {
       .query({ command: 'plan', path: dir, backendConfig: JSON.stringify([{ key: 'bucket', value: 'b' }]) })
     expect(bad.status).toBe(400)
   })
+
+  it('streams a plan whose escape sequence and UTF-8 char are split across chunks', async () => {
+    const dir = tfDir('split-ansi')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'main.tf'), 'resource "s" "t" {}\n')
+    fs.writeFileSync(path.join(dir, '.plan-split-ansi'), '')
+    try {
+      const res = await request(app).get('/api/tf/run-stream').query({ command: 'plan', path: dir })
+      expect(res.status).toBe(200)
+      const events = res.text
+        .split('\n\n')
+        .map(e => e.replace(/^data:\s*/, ''))
+        .filter(Boolean)
+        .map(line => { try { return JSON.parse(line) } catch { return null } })
+        .filter(Boolean)
+      const chunks = events.filter(e => e.type === 'chunk').map(e => e.text)
+      // The fake writes ESC[0 in one chunk and its final 'm' in the next, so at
+      // least one streamed chunk ends inside an escape sequence.
+      expect(chunks.some(c => c.endsWith('\u001b[0'))).toBe(true)
+      // Concatenating the chunks reproduces the full colored output exactly —
+      // nothing lost or corrupted at the split points, and the multi-byte ─
+      // arrived intact (no U+FFFD replacement characters).
+      const joined = chunks.join('')
+      expect(joined).toContain('\u001b[1m  # aws_instance.web\u001b[0m will be created')
+      expect(joined).toContain('\u2500')
+      expect(joined).not.toContain('\ufffd')
+      // The summary is parsed from the ANSI-stripped text despite the splits.
+      const done = events.find(e => e.type === 'done')
+      expect(done.status).toBe(200)
+      expect(done.result.summary).toEqual({ add: 1, update: 0, replace: 0, destroy: 0 })
+    } finally {
+      fs.rmSync(path.join(dir, '.plan-split-ansi'), { force: true })
+    }
+  }, 15_000)
 })
 
 describe('GET /api/tf/state-info', () => {
