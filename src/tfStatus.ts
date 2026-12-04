@@ -51,3 +51,62 @@ export function costNeedsApiKey(result: TfCostResult): boolean {
   const all = [...result.errors, ...result.warnings].join('\n') + '\n' + (result.output ?? '')
   return INFRACOST_KEY_RE.test(all)
 }
+
+// --- Drift details ----------------------------------------------------------
+// A tailored breakdown of what a drift check (terraform plan -detailed-exitcode)
+// actually changed: one entry per affected resource with its action and the
+// attribute-level differences, parsed from the plan text. Pure + ANSI-stripped
+// so it is unit-testable without rendering.
+
+export type DriftChange = { op: '+' | '~' | '-' | '-/+'; attr: string; from?: string; to?: string }
+export type DriftResource = { address: string; action: 'add' | 'update' | 'destroy' | 'replace'; changes: DriftChange[] }
+export type DriftDetails = { resources: DriftResource[]; planLine?: string }
+
+// "  # aws_instance.web will be created" / "... must be replaced"
+const DRIFT_HEADER_RE = /^\s*#\s+(.+?)\s+(?:will be|must be)\s+(.+?)\s*$/
+// "      + ami = "ami-123"" / "      ~ tags = {…} -> {…}" (op char, attr, value)
+const DRIFT_CHANGE_RE = /^\s*([+~-])\s+([A-Za-z0-9_]+)\s*=\s*(.*)$/
+// The resource declaration line restates the address; it is not an attribute.
+const RESOURCE_DECL_RE = /^\s*[+~-]\s*resource\b/
+const PLAN_LINE_RE = /^Plan:\s*\d+ to add/
+
+export function parseDriftDetails(output: string): DriftDetails {
+  const resources: DriftResource[] = []
+  let current: DriftResource | null = null
+  let planLine: string | undefined
+  for (const raw of stripAnsi(output).split('\n')) {
+    const header = DRIFT_HEADER_RE.exec(raw)
+    if (header !== null) {
+      const phrase = header[2].toLowerCase()
+      current = {
+        address: header[1].trim(),
+        action: phrase.includes('created')
+          ? 'add'
+          : phrase.includes('destroyed')
+            ? 'destroy'
+            : phrase.includes('replaced')
+              ? 'replace'
+              : 'update',
+        changes: [],
+      }
+      resources.push(current)
+      continue
+    }
+    const trimmed = raw.trim()
+    if (planLine === undefined && PLAN_LINE_RE.test(trimmed)) {
+      planLine = trimmed
+      continue
+    }
+    if (current === null) continue
+    const change = DRIFT_CHANGE_RE.exec(raw)
+    if (change === null || RESOURCE_DECL_RE.test(raw)) continue
+    const value = change[3].trim()
+    const arrow = value.indexOf(' -> ')
+    current.changes.push(
+      arrow === -1
+        ? { op: change[1] as DriftChange['op'], attr: change[2], to: value }
+        : { op: change[1] as DriftChange['op'], attr: change[2], from: value.slice(0, arrow), to: value.slice(arrow + 4) },
+    )
+  }
+  return { resources, planLine }
+}

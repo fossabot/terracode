@@ -43,10 +43,14 @@ function escapeHtml(s: string): string {
 function applySgr(style: AnsiStyle, params: string[]): AnsiStyle {
   const next = { ...style }
   for (const raw of params) {
-    if (raw === '') continue // empty param means 0
-    const code = Number(raw)
+    // ECMA-48 defaults an empty parameter to 0, so a bare ESC[m resets styling.
+    const code = raw === '' ? 0 : Number(raw)
     if (!Number.isFinite(code)) continue // non-numeric junk; ignore safely
-    if (code === 0) return { ...DEFAULT_STYLE }
+    if (code === 0) {
+      next.bold = DEFAULT_STYLE.bold
+      next.fg = DEFAULT_STYLE.fg
+      continue // parameters after a reset still apply, e.g. ESC[0;32m
+    }
     if (code === 1) next.bold = true
     else if (code === 22 || code === 21) next.bold = false
     else if (code >= 30 && code <= 37) next.fg = FG_NAMES[code - 30]

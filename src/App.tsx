@@ -848,7 +848,15 @@ function App() {
       {sidebarVis.left && (
         <>
           <aside className="file-explorer" style={{ flexBasis: leftWidth }}>
-            <h3>Working Tree</h3>
+            <div className="sidebar-header">
+              <span className="sidebar-title-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="13" height="13">
+                  <rect x="1.5" y="2.5" width="6" height="4.5" rx="1.2" fill="#fff" />
+                  <rect x="1.5" y="5" width="13" height="8.5" rx="1.6" fill="#fff" />
+                </svg>
+              </span>
+              <h3 className="sidebar-title">Working Tree</h3>
+            </div>
             <FileExplorer
               onSelectFile={handleSelectFile}
               selectedFile={activePath}
@@ -1203,8 +1211,17 @@ function App() {
               onDoubleClick={resetRightWidth}
             />
             <aside className="git-sidebar" style={{ flexBasis: rightWidth }}>
-              <div className="git-sidebar-header">
-                <h3>Git</h3>
+              <div className="sidebar-header git-sidebar-header">
+                <span className="sidebar-title-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="#fff" strokeWidth="1.7" strokeLinecap="round">
+                    <circle cx="4.5" cy="3.5" r="1.9" />
+                    <circle cx="4.5" cy="12.5" r="1.9" />
+                    <circle cx="11.5" cy="3.5" r="1.9" />
+                    <path d="M4.5 5.4v5.2" />
+                    <path d="M11.5 5.4c0 3-2.4 4.6-7 5.1" />
+                  </svg>
+                </span>
+                <h3 className="sidebar-title">Git</h3>
                 <button
                   type="button"
                   className="git-collapse-btn"

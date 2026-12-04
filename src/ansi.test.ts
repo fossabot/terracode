@@ -61,6 +61,21 @@ describe('renderAnsiToHtml', () => {
     expect(html).toBe('<span class="tf-ansi-red">removed</span> then plain <span class="tf-ansi-green">added</span>')
   })
 
+  it('treats a bare ESC[m as a reset so styling does not leak', () => {
+    const html = renderAnsiToHtml(`${ESC}[1;32mstyled${ESC}[m plain`)
+    expect(html).toBe('<span class="tf-ansi-bold tf-ansi-green">styled</span> plain')
+  })
+
+  it('applies parameters that follow a reset in the same sequence', () => {
+    const html = renderAnsiToHtml(`${ESC}[31mold${ESC}[0;32mnew`)
+    expect(html).toBe('<span class="tf-ansi-red">old</span><span class="tf-ansi-green">new</span>')
+  })
+
+  it('resets mid-sequence and keeps processing later parameters', () => {
+    const html = renderAnsiToHtml(`${ESC}[1;31;0;32mtext`)
+    expect(html).toBe('<span class="tf-ansi-green">text</span>')
+  })
+
   it('switches colors without a reset by closing the previous span', () => {
     const html = renderAnsiToHtml(`${ESC}[31m-${ESC}[32m+ mixed`)
     expect(html).toBe('<span class="tf-ansi-red">-</span><span class="tf-ansi-green">+ mixed</span>')
