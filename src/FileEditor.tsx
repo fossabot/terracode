@@ -4,8 +4,8 @@ import { escapeHtml, highlightCode } from './highlight'
 type FileEditorProps = {
   value: string
   filePath: string
-  // Soft-wrap long lines. The line-number gutter cannot stay aligned with wrapped
-  // rows in the overlay layout, so it is hidden while wrapping is on.
+  // Soft-wrap long lines. The gutter stays visible: each number aligns with the
+  // first visual row of its logical line (see the ghost rows in wrap mode).
   wrap?: boolean
   // Line whose number was at the top of the read-only view when Edit was clicked.
   // On mount the caret is placed there and scrolled into view, so entering edit
@@ -28,6 +28,11 @@ const FileEditor = ({ value, filePath, wrap = false, initialLine, onChange, find
   const taRef = useRef<HTMLTextAreaElement>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const [cursor, setCursor] = useState({ line: 1, col: 1 })
+
+  // Textarea content-box width in px. In wrap mode the gutter renders a hidden
+  // ghost copy of each logical line at exactly this width so its wrapped height
+  // matches the textarea's visual rows for that line (number stays aligned).
+  const [contentWidth, setContentWidth] = useState(0)
 
   // In-file search/replace state (the bar's open/closed state lives in App).
   const [query, setQuery] = useState('')
@@ -60,6 +65,22 @@ const FileEditor = ({ value, filePath, wrap = false, initialLine, onChange, find
     el.scrollTop = Math.max(0, (initialLine - 3) * lh)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only effect; initialLine is stable per instance
   }, [])
+
+  // Measure the textarea's content box (and track resizes) so wrap-mode gutter
+  // ghosts wrap at exactly the same width as the visible text.
+  useLayoutEffect(() => {
+    if (!wrap) return
+    const el = taRef.current
+    if (el === null) return
+    const measure = () => {
+      const cs = getComputedStyle(el)
+      setContentWidth(Math.max(0, el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)))
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [wrap])
 
   const matchCount = useMemo(
     () => (query === '' ? 0 : value.split(query).length - 1),
@@ -116,7 +137,8 @@ const FileEditor = ({ value, filePath, wrap = false, initialLine, onChange, find
     onChange(parts.join(replacement))
   }
 
-  const totalLines = useMemo(() => value.split('\n').length, [value])
+  const lines = useMemo(() => value.split('\n'), [value])
+  const totalLines = lines.length
 
   const highlightedHtml = useMemo(() => {
     const html = highlightCode(value, filePath)
@@ -132,10 +154,11 @@ const FileEditor = ({ value, filePath, wrap = false, initialLine, onChange, find
   )
 
   // Gutter width scales with the digit count of the last line number.
-  // Shared via CSS var so .editor-wrap's margin-left matches exactly. Zero while
-  // wrapping (the gutter is hidden, see below).
+  // Shared via CSS var so .editor-wrap's margin-left matches exactly. The gutter
+  // stays visible while wrapping; --content-w sizes its ghost rows (see below).
   const shellStyle = {
-    '--gutter-w': wrap ? '0px' : `calc(${String(totalLines).length} * 0.65em + 1.3rem)`,
+    '--gutter-w': `calc(${String(totalLines).length} * 0.65em + 1.3rem)`,
+    ...(wrap ? { '--content-w': `${contentWidth}px` } : {}),
   } as CSSProperties
 
   const updateCursor = (el: HTMLTextAreaElement) => {
@@ -216,11 +239,19 @@ const FileEditor = ({ value, filePath, wrap = false, initialLine, onChange, find
         </div>
       )}
       <div className="editor-shell" style={shellStyle}>
-        {!wrap && (
-          <pre ref={gutterRef} className="editor-gutter" aria-hidden="true">
-            {gutterText}
-          </pre>
-        )}
+        {/* Wrap mode: one row per logical line; the hidden ghost copy wraps at
+            the textarea's content width so the number sits on the first visual
+            row of that line. Non-wrap mode keeps a single pre (cheaper). */}
+        <pre ref={gutterRef} className={`editor-gutter${wrap ? ' editor-gutter-wrap' : ''}`} aria-hidden="true">
+          {wrap
+            ? lines.map((line, i) => (
+                <span key={i} className="gutter-row">
+                  <span className="gutter-num">{i + 1}</span>
+                  <span className="gutter-ghost">{line}</span>
+                </span>
+              ))
+            : gutterText}
+        </pre>
         <div className={`editor-wrap${wrap ? ' editor-wrap-on' : ''}`}>
           <pre ref={preRef} className="editor-highlight" aria-hidden="true">
             <code dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
@@ -254,7 +285,7 @@ const FileEditor = ({ value, filePath, wrap = false, initialLine, onChange, find
             type="button"
             className={`find-toggle${wrap ? ' active' : ''}`}
             onClick={onToggleWrap}
-            title={wrap ? 'Word wrap is on — line numbers are hidden. Click to turn wrap off and show them.' : 'Click to soft-wrap long lines (hides the line-number gutter).'}
+            title={wrap ? 'Word wrap is on — line numbers align with the start of each logical line. Click to turn wrap off.' : 'Click to soft-wrap long lines.'}
           >
             {wrap ? 'wrap on' : 'wrap off'}
           </button>

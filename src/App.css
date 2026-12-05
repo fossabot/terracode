@@ -47,12 +47,50 @@
   padding: 0;
 }
 
-/* Header row of the Git sidebar: title left, collapse button right. The button
-   shares sidebarVis.right with Ctrl+Shift+B and the collapsed strip below. */
-.git-sidebar-header {
+/* Sidebar section headers ("Working Tree" left, "Git" right): a centered
+   icon+title band that bleeds over the sidebar's 1rem padding to span edge to
+   edge, with a hairline separating it from the content below. Hardcoded light
+   colors — both sidebars keep this background in every OS theme (see above). */
+.sidebar-header {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
+  gap: 0.5rem;
+  box-sizing: border-box;
+  margin: -1rem -1rem 0.75rem;
+  padding: 0.6rem 2.5rem;
+  background: linear-gradient(180deg, #ffffff 0%, #f4f5f9 100%);
+  border-bottom: 1px solid #d8dee4;
+}
+
+.sidebar-title-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #7c3aed 0%, #a855f7 100%);
+  box-shadow: 0 1px 3px rgba(124, 58, 237, 0.4);
+}
+
+.sidebar-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  color: #24292f;
+}
+
+/* The collapse button floats at the band's right edge so the title stays
+   perfectly centered regardless of its width. */
+.git-sidebar-header .git-collapse-btn {
+  position: absolute;
+  right: 0.75rem;
+  top: 50%;
+  transform: translateY(-50%);
 }
 
 .git-collapse-btn {
@@ -117,18 +155,21 @@
    colors on all of them (sidebar buttons are solid #1b2040 with white text). */
 .file-explorer .path-bar button,
 .file-explorer .allow-folder-btn,
+.file-explorer .tree-refresh-btn,
 .file-explorer .tree-row-actions button {
   color: #fff;
 }
 
 /* Inputs also get a dark UA field background under color-scheme: dark, so pin
    an explicit light background to match the rest of the sidebar. */
-.file-explorer .path-bar input {
+.file-explorer .path-bar input,
+.file-explorer .tree-create-row input {
   background: #fff;
   color: #24292f;
 }
 
-.file-explorer .path-bar input::placeholder {
+.file-explorer .path-bar input::placeholder,
+.file-explorer .tree-create-row input::placeholder {
   color: #6b7280;
 }
 
@@ -173,14 +214,14 @@
 /* Simplified folder/file styles */
 .folder,
 .file {
-  padding: 0.5rem;
-  margin: 0.25rem 0;
+  padding: 0.3rem 0.5rem;
+  margin: 0.125rem 0;
   border-radius: 4px;
   cursor: pointer;
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  font-size: 14px;
+  font-size: 13px;
 }
 
 .folder:hover,
@@ -224,8 +265,36 @@
 /* Children container */
 .children {
   padding-left: 1rem;
-  margin-top: 0.5rem;
+  margin-top: 0.25rem;
   border-left: 1px solid #dcdfe6;
+}
+
+/* Inline new-file/new-folder name input, shown inside a folder's children */
+.tree-create-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  margin: 0.25rem 0;
+}
+
+.tree-create-row .file-icon {
+  width: 12px;
+  text-align: center;
+}
+
+.tree-create-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.35rem 0.5rem;
+  font-size: 14px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.tree-create-row input:focus {
+  outline: 2px solid var(--accent, #4a7dff);
+  outline-offset: -1px;
 }
 
 /* Terra Code brand header — full-width gradient bar above the workspace. The
@@ -527,22 +596,40 @@ body.tb-resizing .tb-resizer {
 }
 
 .root-path {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   font-size: 12px;
   opacity: 0.7;
   margin-bottom: 0.5rem;
+}
+
+.root-path > span {
+  min-width: 0;
   word-break: break-all;
 }
 
-/* New file/folder toolbar */
-.tree-actions {
-  margin-bottom: 0.5rem;
+/* Manual refresh for the tree + right-hand Git sidebar */
+.tree-refresh-btn {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  background: #1b2040;
+  border: none;
+  color: #fff;
+  border-radius: 6px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+  opacity: 0.75;
 }
 
-.tree-actions button {
-  flex: 1;
+.tree-refresh-btn:hover {
+  opacity: 1;
 }
 
-/* Per-row rename/delete actions, visible on hover */
+/* Per-row create/rename/delete actions, visible on hover */
 .tree-row-actions {
   display: none;
   margin-left: auto;
@@ -765,8 +852,9 @@ body.tb-resizing .tb-resizer {
 
 /* Overlay editor: highlighted <pre> behind a transparent <textarea>.
    Font metrics must stay identical to .file-content for alignment.
-   No soft-wrap in the editor (white-space: pre) so the line-number gutter
-   stays aligned; long lines scroll horizontally instead.
+   Default is white-space: pre (long lines scroll horizontally); wrap mode
+   soft-wraps both overlay layers identically and the gutter follows via its
+   ghost rows (see .gutter-row below).
 
    The textarea defines the editor box height (min-height, user-resizable).
    The gutter is absolutely positioned against that box — if it were an
@@ -835,11 +923,33 @@ body.tb-resizing .tb-resizer {
   letter-spacing: inherit;
 }
 
-/* Word wrap on (settings): soft-wrap long lines in the editor. The gutter is hidden
-   in this mode (see FileEditor), so both overlay layers span the full shell width.
-   Both layers get identical wrapping, keeping highlight and textarea aligned. */
+/* Word wrap on (settings): soft-wrap long lines in the editor. Both overlay
+   layers get identical wrapping, keeping highlight and textarea aligned. */
 .editor-wrap.editor-wrap-on .editor-highlight,
 .editor-wrap.editor-wrap-on .editor-input {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Wrap-mode gutter (see FileEditor): one row per logical line. The hidden ghost
+   copy wraps at exactly the textarea's content width (--content-w), so each row
+   is as tall as that line's visual rows and its number stays on the first one. */
+.gutter-row {
+  display: flex;
+  align-items: flex-start;
+}
+
+.gutter-num {
+  /* Non-shrinking: the ghost's fixed --content-w basis would otherwise push
+     this item to zero width and clip the digits. Reserve the full column and
+     right-align, matching the non-wrap gutter exactly. */
+  flex: 0 0 100%;
+  text-align: right;
+}
+
+.gutter-ghost {
+  flex: 0 0 var(--content-w, 0px);
+  visibility: hidden;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -1039,11 +1149,229 @@ body.tb-resizing .tb-resizer {
   margin-right: 0.25rem;
 }
 
-/* The Find toggle (drift row) and the find-bar buttons share the
-   toolbar-button look, so they are folded into every rule below — including
-   the dark-theme background overrides. */
+/* "show details" checkbox in the drift row — same inline-label look as the
+   workspace/var-file selectors next to it. */
+.tf-drift-show-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.tf-drift-show-label input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* Drift details section: tailored breakdown of what the last check found —
+   one row per resource with its action and attribute-level differences. */
+.tf-drift-details {
+  margin: 0.5rem 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+
+.tf-drift-details-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.tf-drift-details-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-h);
+}
+
+.tf-drift-details-time {
+  font-size: 11px;
+  opacity: 0.65;
+}
+
+.tf-drift-details-close {
+  margin-left: auto;
+  padding: 0 0.4rem;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.tf-drift-details-close:hover {
+  background: rgba(127, 127, 127, 0.18);
+}
+
+.tf-drift-details-ok,
+.tf-drift-details-plan {
+  margin: 0;
+  padding: 0.5rem 0.6rem;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.tf-drift-details-plan {
+  border-bottom: 1px solid var(--border);
+  opacity: 0.85;
+}
+
+.tf-drift-resources {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.tf-drift-resource {
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.tf-drift-resource:last-child {
+  border-bottom: none;
+}
+
+.tf-drift-resource-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+}
+
+.tf-drift-glyph {
+  font-weight: 700;
+  width: 1em;
+  text-align: center;
+  flex: none;
+}
+
+/* Action colors reuse the theme-aware ANSI palette variables. */
+.tf-drift-action-add .tf-drift-glyph,
+.tf-drift-action-add .tf-drift-action-label {
+  color: var(--ansi-green);
+}
+
+.tf-drift-action-update .tf-drift-glyph,
+.tf-drift-action-update .tf-drift-action-label {
+  color: var(--ansi-yellow);
+}
+
+.tf-drift-action-destroy .tf-drift-glyph,
+.tf-drift-action-destroy .tf-drift-action-label {
+  color: var(--ansi-red);
+}
+
+.tf-drift-action-replace .tf-drift-glyph,
+.tf-drift-action-replace .tf-drift-action-label {
+  color: var(--ansi-magenta);
+}
+
+/* Data-source reads are not changes; they get a neutral cyan treatment. */
+.tf-drift-action-read .tf-drift-glyph,
+.tf-drift-action-read .tf-drift-action-label {
+  color: var(--ansi-cyan);
+}
+
+/* Incomplete/partial breakdown notice + the raw plan output fallback. */
+.tf-drift-details-incomplete {
+  margin: 0;
+  padding: 0.5rem 0.6rem;
+  font-size: 12px;
+  color: var(--ansi-yellow);
+}
+
+.tf-drift-raw {
+  border-top: 1px solid var(--border);
+  padding: 0.4rem 0.6rem;
+}
+
+.tf-drift-raw summary {
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text-h);
+}
+
+.tf-drift-raw pre {
+  margin: 0.4rem 0 0;
+  padding: 0.5rem;
+  max-height: 16rem;
+  overflow: auto;
+  font-family: var(--user-mono, var(--mono));
+  font-size: 11px;
+  color: var(--text);
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.tf-drift-address {
+  font-family: var(--user-mono, var(--mono));
+  font-size: 12px;
+  color: var(--text-h);
+  word-break: break-all;
+}
+
+.tf-drift-action-label {
+  font-size: 11px;
+  opacity: 0.9;
+}
+
+.tf-drift-changes {
+  list-style: none;
+  margin: 0.3rem 0 0;
+  padding-left: 1.45em;
+  font-family: var(--user-mono, var(--mono));
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.tf-drift-changes li {
+  padding: 0.08rem 0;
+  word-break: break-all;
+}
+
+.tf-drift-from {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
+.tf-drift-to {
+  font-weight: 600;
+}
+
+/* "Changes to Outputs" section of the drift breakdown: parsed separately from
+   resources so mixed plans keep every output change visible. */
+.tf-drift-outputs {
+  border-top: 1px solid var(--border);
+  padding: 0.4rem 0.6rem;
+}
+
+.tf-drift-outputs-title {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.tf-drift-outputs .tf-drift-changes {
+  margin-top: 0.2rem;
+  padding-left: 0.2em;
+}
+
+/* The find-bar buttons share the toolbar-button look, so they are folded into
+   every rule below — including the dark-theme background overrides. */
 .tf-toolbar button,
-.tf-drift-row .tf-log-toggle,
 .find-bar button {
   padding: 0.3rem 0.8rem;
   font-size: 13px;
@@ -1055,13 +1383,11 @@ body.tb-resizing .tb-resizer {
 }
 
 .tf-toolbar button:hover:not(:disabled),
-.tf-drift-row .tf-log-toggle:hover:not(:disabled),
 .find-bar button:hover:not(:disabled) {
   background: #cbd5e1;
 }
 
 .tf-toolbar button:disabled,
-.tf-drift-row .tf-log-toggle:disabled,
 .find-bar button:disabled {
   opacity: 0.5;
   cursor: default;
@@ -1208,17 +1534,40 @@ body.tb-resizing .tb-resizer {
   max-height: none;
 }
 
+/* ANSI styling for terraform console output. renderAnsiToHtml wraps styled
+   runs in these spans; the palette follows the theme via --ansi-* variables so
+   colors stay readable on both the light and dark log backgrounds. */
+.tf-ansi-bold {
+  font-weight: 700;
+}
+
+.tf-ansi-black { color: var(--ansi-black); }
+.tf-ansi-red { color: var(--ansi-red); }
+.tf-ansi-green { color: var(--ansi-green); }
+.tf-ansi-yellow { color: var(--ansi-yellow); }
+.tf-ansi-blue { color: var(--ansi-blue); }
+.tf-ansi-magenta { color: var(--ansi-magenta); }
+.tf-ansi-cyan { color: var(--ansi-cyan); }
+.tf-ansi-white { color: var(--ansi-white); }
+
+.tf-ansi-bright-black { color: var(--ansi-bright-black); }
+.tf-ansi-bright-red { color: var(--ansi-bright-red); }
+.tf-ansi-bright-green { color: var(--ansi-bright-green); }
+.tf-ansi-bright-yellow { color: var(--ansi-bright-yellow); }
+.tf-ansi-bright-blue { color: var(--ansi-bright-blue); }
+.tf-ansi-bright-magenta { color: var(--ansi-bright-magenta); }
+.tf-ansi-bright-cyan { color: var(--ansi-bright-cyan); }
+.tf-ansi-bright-white { color: var(--ansi-bright-white); }
+
 /* Action row under the live log reuses the toolbar button styling. */
 .tf-actions {
   margin-top: 0.5rem;
   flex-shrink: 0;
 }
 
-/* Active state for the Log toggle and Find buttons (kept on hover too). */
+/* Active state for the Log and Find toggles (kept on hover too). */
 .tf-toolbar button.active,
-.tf-toolbar button.active:hover:not(:disabled),
-.tf-drift-row .tf-log-toggle.active,
-.tf-drift-row .tf-log-toggle.active:hover:not(:disabled) {
+.tf-toolbar button.active:hover:not(:disabled) {
   background: var(--accent);
   border-color: var(--accent-border);
   color: #fff;
@@ -1456,7 +1805,6 @@ body.tb-resizing .tb-resizer {
   :root:not(.theme-light) .tf-toolbar button,
   :root:not(.theme-light) .tf-changed-list button,
   :root:not(.theme-light) .tf-state-list button,
-  :root:not(.theme-light) .tf-drift-row .tf-log-toggle,
   :root:not(.theme-light) .find-bar button {
     background: #2d333b;
   }
@@ -1464,7 +1812,6 @@ body.tb-resizing .tb-resizer {
   :root:not(.theme-light) .tf-toolbar button:hover:not(:disabled),
   :root:not(.theme-light) .tf-changed-list button.active,
   :root:not(.theme-light) .tf-state-list button:hover,
-  :root:not(.theme-light) .tf-drift-row .tf-log-toggle:hover:not(:disabled),
   :root:not(.theme-light) .find-bar button:hover:not(:disabled) {
     background: #444c56;
   }
@@ -1617,10 +1964,33 @@ body.tb-resizing .tb-resizer {
   background: var(--code-bg);
 }
 
+/* Credentials card header — same treatment as the sidebar section bands:
+   gradient icon tile + bold label on a band that bleeds to the card edges,
+   with a hairline under it. Hardcoded light colors are safe here: these cards
+   only render inside the settings drawer, which stays light in every theme. */
 .tf-creds-header {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  margin: -0.625rem -0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  background: linear-gradient(180deg, #ffffff 0%, #f4f5f9 100%);
+  border-bottom: 1px solid #d0d7de;
+  border-radius: 4px 4px 0 0;
+}
+
+.tf-creds-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+/* "Configured:" micro-label above the provider chips. */
+.tf-creds-sublabel {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 11px;
+  opacity: 0.6;
 }
 
 .tf-creds-status,
@@ -1891,6 +2261,44 @@ body.tb-resizing .tb-resizer {
 .tf-console-form button:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* Neutral ghost variant of the form buttons (Clear field, not submit). */
+.tf-console-form button.tf-console-clean {
+  background: transparent;
+  border-color: var(--border);
+}
+
+.tf-console-form button.tf-console-clean:hover:not(:disabled) {
+  background: var(--code-bg);
+}
+
+.tf-console-entry-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.tf-console-entry-head code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tf-console-dismiss {
+  flex-shrink: 0;
+  padding: 0.15rem 0.5rem;
+  font-size: 12px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.tf-console-dismiss:hover {
+  color: #d64545;
+  border-color: #d64545;
 }
 
 .tf-console-entry code {

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
+import { renderAnsiToHtml, stripAnsi } from './ansi'
 import CloudLogin from './CloudLogin'
 import PlanGraph from './PlanGraph'
 import RegistryPanel from './RegistryPanel'
 import TfProjectPicker from './TfProjectPicker'
-import { costFailureDetail, costNeedsApiKey, driftOutcome } from './tfStatus'
+import { costFailureDetail, costNeedsApiKey, driftOutcome, parseDriftDetails, type DriftChange } from './tfStatus'
 import {
   getTfCost,
   getTfCostAvailability,
@@ -40,9 +41,9 @@ type TerraformPanelProps = {
   logOpen?: boolean
   onToggleLog?: () => void
   onOpenLog?: () => void
-  // Find (in-file search) is owned by App; the button sits next to the drift
-  // badge so it is reachable from any view mode. Hidden when no file can be
-  // searched.
+  // Find (in-file search) is owned by App; the button sits next to the Log
+  // toggle in the top toolbar so it is reachable from any view mode. Hidden
+  // when no file can be searched.
   findAvailable?: boolean
   findActive?: boolean
   onToggleFind?: () => void
@@ -72,10 +73,45 @@ const VARFILE_COMMANDS: ReadonlySet<TfCommand> = new Set([
 const DRIFT_INTERVAL_KEY = 'terracode.tf-drift-interval'
 const DRIFT_INTERVALS = [5, 10, 30] as const
 
+// Preference: when on, every drift check that finds changes automatically opens
+// the detailed breakdown (no extra button needed). Persisted globally.
+const DRIFT_DETAILS_KEY = 'terracode.tf-drift-show-details'
+
+function loadShowDriftDetails(): boolean {
+  try {
+    return localStorage.getItem(DRIFT_DETAILS_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function saveShowDriftDetails(on: boolean): void {
+  try {
+    if (on) localStorage.setItem(DRIFT_DETAILS_KEY, '1')
+    else localStorage.removeItem(DRIFT_DETAILS_KEY)
+  } catch {
+    // Storage unavailable; the preference just won't persist.
+  }
+}
+
+// Glyph + wording per drift action, matching the badge symbols (+ ~ ↻ −).
+const DRIFT_GLYPHS = { add: '+', update: '~', destroy: '−', replace: '↻', read: '◌' } as const
+const DRIFT_ACTION_LABELS = {
+  add: 'will be created',
+  update: 'will be updated in-place',
+  destroy: 'will be destroyed',
+  replace: 'must be replaced',
+  read: 'will be read (data source)',
+} as const
+
 // Failed checks are status feedback, not results: they auto-dismiss so a stale
 // red badge/section does not linger on screen (full output stays in the Log).
 const DRIFT_ERROR_DISMISS_MS = 10_000
 const COST_FAIL_DISMISS_MS = 15_000
+
+// Console results are transient scratch output: keep only the three most recent
+// so the panel does not grow unbounded while the user experiments.
+const CONSOLE_HISTORY_LIMIT = 3
 
 function loadDriftInterval(): number {
   try {
@@ -223,6 +259,41 @@ function logStatusText(result: TfRunResult): { ok: boolean; text: string } {
 
 type ConsoleEntry = { expr: string; output: string; ok: boolean }
 
+// Memoized ANSI-rendered <pre>: the panel re-renders on every streamed chunk,
+// so cache the rendered HTML per text value instead of re-running the SGR
+// state machine over unchanged entries.
+const AnsiPre = memo(function AnsiPre({ text, className }: { text: string; className?: string }) {
+  const html = useMemo(() => renderAnsiToHtml(text), [text])
+  return <pre className={className} dangerouslySetInnerHTML={{ __html: html }} />
+})
+
+// One attribute-change row ("attr = to" or "from → to"), shared by the resource
+// breakdown and the output-changes section so both render identically.
+function DriftChangeList({ changes }: { changes: DriftChange[] }) {
+  return (
+    <ul className="tf-drift-changes">
+      {changes.map((c, i) => (
+        <li key={`${c.attr}-${i}`}>
+          <code>{c.attr}</code>
+          {c.from !== undefined ? (
+            <>
+              {' '}
+              <span className="tf-drift-from">{c.from}</span>
+              <span aria-hidden="true"> → </span>
+              <span className="tf-drift-to">{c.to}</span>
+            </>
+          ) : (
+            <>
+              {' = '}
+              <span className="tf-drift-to">{c.to}</span>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplied, logOpen = false, onToggleLog, onOpenLog, findAvailable = false, findActive = false, onToggleFind, onToggleTerminal }: TerraformPanelProps): ReactElement => {
   const [running, setRunning] = useState<TfCommand | null>(null)
   const [result, setResult] = useState<TfRunResult | null>(null)
@@ -239,7 +310,29 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
   // Live command output for the Log view (accumulated SSE chunks). Shown
   // verbatim — exactly what terraform prints to a shell.
   const [logText, setLogText] = useState('')
+  // Streamed chunks are buffered and flushed ~20x/sec so the ANSI re-render of
+  // the full log runs a few times per second instead of once per SSE event.
+  const logBufferRef = useRef('')
+  const logFlushTimerRef = useRef<number | null>(null)
   const logRef = useRef<HTMLElement | null>(null)
+
+  function flushLogBuffer() {
+    if (logFlushTimerRef.current !== null) {
+      window.clearTimeout(logFlushTimerRef.current)
+      logFlushTimerRef.current = null
+    }
+    const pending = logBufferRef.current
+    if (pending === '') return
+    logBufferRef.current = ''
+    setLogText(prev => prev + pending)
+  }
+
+  function appendLogChunk(text: string) {
+    logBufferRef.current += text
+    if (logFlushTimerRef.current === null) {
+      logFlushTimerRef.current = window.setTimeout(flushLogBuffer, 50)
+    }
+  }
 
   // Keep the live log pinned to the bottom while new output arrives.
   useEffect(() => {
@@ -252,6 +345,14 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
   useEffect(
     () => () => {
       if (versionTimerRef.current !== null) window.clearTimeout(versionTimerRef.current)
+    },
+    [],
+  )
+
+  // Drop a pending log flush when the panel goes away.
+  useEffect(
+    () => () => {
+      if (logFlushTimerRef.current !== null) window.clearTimeout(logFlushTimerRef.current)
     },
     [],
   )
@@ -306,9 +407,14 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
     checkedAt?: number
     summary?: TfPlanSummary | null
     message?: string
+    // Raw plan text of the last successful check — parsed into the detailed
+    // breakdown shown when "show details" is enabled.
+    output?: string
   }
   const [drift, setDrift] = useState<DriftState>({ status: 'idle' })
   const [driftInterval, setDriftInterval] = useState<number>(loadDriftInterval)
+  const [showDriftDetails, setShowDriftDetails] = useState<boolean>(loadShowDriftDetails)
+  const [driftDetailsOpen, setDriftDetailsOpen] = useState(false)
   const driftBusyRef = useRef(false)
   const driftDismissRef = useRef<number | null>(null)
 
@@ -368,10 +474,11 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
     setInstallError('')
     try {
       const res = await installTfVersion(version)
-      if (res.timedOut || (res.exitCode !== null && res.exitCode !== 0)) {
-        setInstallError(
-          `Install of ${version} failed${res.timedOut ? ' (timed out)' : ''}: ${res.output.slice(-300)}`,
-        )
+        if (res.timedOut || (res.exitCode !== null && res.exitCode !== 0)) {
+          // Stripped first so escape codes cannot eat part of the tail window.
+          setInstallError(
+            `Install of ${version} failed${res.timedOut ? ' (timed out)' : ''}: ${stripAnsi(res.output).slice(-300)}`,
+          )
       } else {
         refreshVersions()
       }
@@ -469,17 +576,21 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
       if (res.command === 'console-eval') {
         const ok = !res.timedOut && res.exitCode === 0
         const output = (ok ? res.output : `exit code ${res.exitCode}\n${res.output}`).trim()
-        setConsoleHistory(h => [{ expr, output, ok }, ...h].slice(0, 10))
+        setConsoleHistory(h => [{ expr, output, ok }, ...h].slice(0, CONSOLE_HISTORY_LIMIT))
         if (ok) setConsoleExpr('')
       } else {
-        setConsoleHistory(h => [{ expr, output: 'Unexpected response from server.', ok: false }, ...h].slice(0, 10))
+        setConsoleHistory(h => [{ expr, output: 'Unexpected response from server.', ok: false }, ...h].slice(0, CONSOLE_HISTORY_LIMIT))
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Evaluation failed'
-      setConsoleHistory(h => [{ expr, output: message, ok: false }, ...h].slice(0, 10))
+      setConsoleHistory(h => [{ expr, output: message, ok: false }, ...h].slice(0, CONSOLE_HISTORY_LIMIT))
     } finally {
       setConsoleBusy(false)
     }
+  }
+
+  const dismissConsoleEntry = (index: number) => {
+    setConsoleHistory(h => h.filter((_, i) => i !== index))
   }
 
   // --- Drift detection --------------------------------------------------------
@@ -519,8 +630,17 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
       const res = await runTerraform('drift', dirPath, opts)
       if (res.command === 'drift') {
         const out = driftOutcome(res)
-        setDrift({ status: out.status, checkedAt: Date.now(), summary: res.summary, message: out.message })
+        setDrift({
+          status: out.status,
+          checkedAt: Date.now(),
+          summary: res.summary,
+          message: out.message,
+          output: out.status === 'error' ? undefined : res.output,
+        })
         if (out.status === 'error') scheduleDriftDismiss()
+        // "Show details" on: open the breakdown automatically whenever a check
+        // finds changes (manual run or the auto-check timer alike).
+        else if (showDriftDetails && out.status === 'drifted') setDriftDetailsOpen(true)
       }
     } catch (err) {
       setDrift({ status: 'error', checkedAt: Date.now(), message: err instanceof Error ? err.message : 'Drift check failed' })
@@ -528,7 +648,15 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
     } finally {
       driftBusyRef.current = false
     }
-  }, [dirPath, selectedVarFile, varFiles, clearDriftDismiss, scheduleDriftDismiss])
+  }, [dirPath, selectedVarFile, varFiles, clearDriftDismiss, scheduleDriftDismiss, showDriftDetails])
+
+  // Parsed breakdown of the last successful check's plan text (memoized: the
+  // raw output only changes when a new check completes).
+  const driftParsed = useMemo(() => parseDriftDetails(drift.output ?? ''), [drift.output])
+  // Output changes count as parsed content: an output-only plan is not "nothing
+  // parsed", so it never falls back to the clean-state message.
+  const hasOutputChanges = (driftParsed.outputChanges?.length ?? 0) > 0
+  const nothingParsed = driftParsed.resources.length === 0 && !hasOutputChanges
 
   // Periodic re-check while the panel is open (0 = off). The interval resets if
   // the remembered var file changes; checks never overlap.
@@ -642,6 +770,11 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
     }
     setVersionDismissed(false)
     setLogText('')
+    logBufferRef.current = ''
+    if (logFlushTimerRef.current !== null) {
+      window.clearTimeout(logFlushTimerRef.current)
+      logFlushTimerRef.current = null
+    }
     // Open the Log view so output streams in real time, like a terminal.
     onOpenLog?.()
     try {
@@ -650,9 +783,16 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
           command,
           dirPath,
           {
-            onChunk: text => setLogText(prev => prev + text),
-            onDone: r => resolve(r),
-            onError: msg => reject(new Error(msg))
+            onChunk: text => appendLogChunk(text),
+            // Flush the buffer so the final log is complete before the result lands.
+            onDone: r => {
+              flushLogBuffer()
+              resolve(r)
+            },
+            onError: msg => {
+              flushLogBuffer()
+              reject(new Error(msg))
+            }
           },
           effectiveOpts,
         )
@@ -824,6 +964,21 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
 
   const logStatus = !running && result !== null ? logStatusText(result) : null
 
+  // Log view content: the streamed output (ANSI-rendered in the JSX below) or
+  // a placeholder while nothing has run yet.
+  const logViewText =
+    logText !== ''
+      ? logText
+      : running !== null
+        ? 'Waiting for terraform output…'
+        : result === null
+          ? '(no command run yet — press Init, Format, Validate or Plan above)'
+          : ''
+
+  // Memoized: re-rendering the whole accumulated log on every unrelated panel
+  // update would be O(log size) work per render.
+  const logViewHtml = useMemo(() => renderAnsiToHtml(logViewText), [logViewText])
+
   const currentWorkspace = workspaces?.find(w => w.current)?.name ?? ''
 
   // Backend badge text for the state bar.
@@ -920,6 +1075,15 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
           </button>
         )}
         <span className="tf-toolbar-spacer" />
+        {onToggleFind !== undefined && findAvailable && (
+          <button
+            onClick={onToggleFind}
+            className={`tf-log-toggle${findActive ? ' active' : ''}`}
+            title="Search the open file (Ctrl+F)"
+          >
+            Find
+          </button>
+        )}
         <button
           onClick={onToggleLog}
           className={`tf-log-toggle${logOpen ? ' active' : ''}`}
@@ -1143,15 +1307,20 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
         >
           {driftBadgeText}
         </button>
-        {onToggleFind !== undefined && findAvailable && (
-          <button
-            onClick={onToggleFind}
-            className={`tf-log-toggle${findActive ? ' active' : ''}`}
-            title="Search the open file (Ctrl+F)"
-          >
-            Find
-          </button>
-        )}
+        <label
+          className="tf-drift-show-label"
+          title="Automatically open a detailed breakdown of what drifted after each check — manual or on the timer above"
+        >
+          <input
+            type="checkbox"
+            checked={showDriftDetails}
+            onChange={e => {
+              setShowDriftDetails(e.target.checked)
+              saveShowDriftDetails(e.target.checked)
+            }}
+          />
+          show details
+        </label>
         <label className="tf-ws-label" title="Re-check for drift automatically while this panel is open">
           auto
           <select
@@ -1169,6 +1338,75 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
           </select>
         </label>
       </div>
+
+      {/* Drift details: tailored breakdown of what the last check found. Opens
+          automatically after each check when "show details" is enabled; can be
+          closed here and re-opens on the next drifted run. */}
+      {driftDetailsOpen && drift.output !== undefined && (
+        <div className="tf-drift-details">
+          <div className="tf-drift-details-head">
+            <span className="tf-drift-details-title">Drift details</span>
+            {drift.checkedAt !== undefined && (
+              <span className="tf-drift-details-time">{new Date(drift.checkedAt).toLocaleTimeString()}</span>
+            )}
+            <button
+              type="button"
+              className="tf-drift-details-close"
+              onClick={() => setDriftDetailsOpen(false)}
+              aria-label="Close drift details"
+              title="Close"
+            >
+              ×
+            </button>
+          </div>
+          {drift.status === 'ok' && nothingParsed ? (
+            <p className="tf-drift-details-ok">No changes detected — the configuration matches the cloud state.</p>
+          ) : (
+            <>
+              {/* An empty or partially parsed breakdown does not prove the absence
+                  of changes: say so and keep the raw plan output available. */}
+              {(nothingParsed || driftParsed.partial === true) && (
+                <p className="tf-drift-details-incomplete">
+                  {nothingParsed
+                    ? 'The check reported changes, but their details could not be parsed from the plan output.'
+                    : 'Some of the plan output could not be parsed — the breakdown below may be incomplete.'}{' '}
+                  The full output is shown underneath.
+                </p>
+              )}
+              {driftParsed.planLine !== undefined && <p className="tf-drift-details-plan">{driftParsed.planLine}</p>}
+              <ul className="tf-drift-resources">
+                {driftParsed.resources.map(r => (
+                  <li key={r.address} className={`tf-drift-resource tf-drift-action-${r.action}`}>
+                    <div className="tf-drift-resource-head">
+                      <span className="tf-drift-glyph" aria-hidden="true">
+                        {DRIFT_GLYPHS[r.action]}
+                      </span>
+                      <code className="tf-drift-address">{r.address}</code>
+                      <span className="tf-drift-action-label">{DRIFT_ACTION_LABELS[r.action]}</span>
+                    </div>
+                    {r.changes.length > 0 && <DriftChangeList changes={r.changes} />}
+                  </li>
+                ))}
+              </ul>
+              {/* Output changes are parsed separately so mixed plans keep every
+                  one of them; they never leak into a resource and never trigger
+                  the clean-state message. */}
+              {hasOutputChanges && (
+                <div className="tf-drift-outputs">
+                  <span className="tf-drift-outputs-title">Changes to Outputs</span>
+                  <DriftChangeList changes={driftParsed.outputChanges ?? []} />
+                </div>
+              )}
+              {(nothingParsed || driftParsed.partial === true) && (
+                <details className="tf-drift-raw">
+                  <summary>Raw plan output</summary>
+                  <pre>{drift.output}</pre>
+                </details>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Console expression evaluator */}
       {consoleOpen && (
@@ -1190,11 +1428,32 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
             <button type="submit" disabled={consoleBusy || consoleExpr.trim() === ''}>
               {consoleBusy ? 'Evaluating…' : 'Evaluate'}
             </button>
+            <button
+              type="button"
+              className="tf-console-clean"
+              onClick={() => setConsoleExpr('')}
+              disabled={consoleBusy || consoleExpr === ''}
+              title="Clear the expression field"
+            >
+              Clean
+            </button>
           </form>
           {consoleHistory.map((h, i) => (
             <div key={`${i}:${h.expr}`} className="tf-console-entry">
-              <code>{h.expr}</code>
-              <pre className={`tf-console-out${h.ok ? '' : ' error'}`}>{h.output || '(no output)'}</pre>
+              <div className="tf-console-entry-head">
+                <code>{h.expr}</code>
+                <button
+                  type="button"
+                  className="tf-console-dismiss"
+                  onClick={() => dismissConsoleEntry(i)}
+                  aria-label={`Close result for ${h.expr}`}
+                  title="Close this result"
+                >
+                  Close
+                </button>
+              </div>
+              {/* Same ANSI rendering as the log view (errors arrive colored). */}
+              <AnsiPre text={h.output || '(no output)'} className={`tf-console-out${h.ok ? '' : ' error'}`} />
             </div>
           ))}
         </div>
@@ -1308,23 +1567,20 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
           {logStatus !== null && (
             <p className={`tf-status ${logStatus.ok ? 'ok' : 'error'}`}>{logStatus.text}</p>
           )}
-          {result !== null && 'output' in result && /No valid credential sources found|failed to refresh cached credentials/i.test(result.output) && (
+          {/* Stripped: escape codes can sit inside the phrase in colored output. */}
+          {result !== null && 'output' in result && /No valid credential sources found|failed to refresh cached credentials/i.test(stripAnsi(result.output)) && (
             <p className="tf-status error">AWS credentials are unavailable. Check your local credential chain or open Login and authenticate AWS; unlocking the store alone does not start a cloud session.</p>
           )}
+          {/* ANSI-rendered: terraform's colors show exactly as in a terminal.
+              renderAnsiToHtml HTML-escapes every character of the output, so
+              only our own span wrappers reach the DOM — never executable HTML. */}
           <pre
             ref={el => {
               logRef.current = el
             }}
             className="tf-output tf-live-log"
-          >
-            {logText !== ''
-              ? logText
-              : running !== null
-                ? 'Waiting for terraform output…'
-                : result === null
-                  ? '(no command run yet — press Init, Format, Validate or Plan above)'
-                  : ''}
-          </pre>
+            dangerouslySetInnerHTML={{ __html: logViewHtml }}
+          />
           {!running && result !== null && (
             <div className="tf-toolbar tf-actions">
               {result.command === 'plan' && result.exitCode === 0 && !result.timedOut && planHasChanges(result.summary) && (

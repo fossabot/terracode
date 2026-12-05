@@ -16,7 +16,7 @@ vi.mock('./api', () => ({
   replaceInFile: vi.fn()
 }))
 
-import { listDir, getGitStatus, listRoots, searchFiles, replaceInFile } from './api'
+import { createEntry, listDir, getGitStatus, listRoots, searchFiles, replaceInFile } from './api'
 
 describe('FileExplorer Component', () => {
   beforeEach(() => {
@@ -156,5 +156,125 @@ describe('FileExplorer Component', () => {
     await waitFor(() => {
       expect(screen.getByText('Replaced 1 occurrence in 1/2 file(s) — 1 failed')).toBeInTheDocument()
     })
+  })
+
+  describe('creating entries inside folders', () => {
+    const folderEntries = [
+      { name: 'src', path: '/root/src', isDirectory: true },
+      { name: 'readme.md', path: '/root/readme.md', isDirectory: false }
+    ]
+
+    beforeEach(() => {
+      ;(listDir as any).mockResolvedValue(folderEntries)
+      ;(createEntry as any).mockResolvedValue({})
+    })
+
+    it('shows create actions on folder rows but not file rows', async () => {
+      render(<FileExplorer onSelectFile={vi.fn()} />)
+
+      await waitFor(() => expect(screen.getByText('src')).toBeInTheDocument())
+      expect(screen.getByTitle('New file in src')).toBeInTheDocument()
+      expect(screen.getByTitle('New folder in src')).toBeInTheDocument()
+
+      const fileRow = screen.getByText('readme.md').closest('.file')!
+      expect(fileRow.querySelectorAll('button[title^="New "]')).toHaveLength(0)
+    })
+
+    it('creates a new file via the inline input (Enter commits)', async () => {
+      render(<FileExplorer onSelectFile={vi.fn()} />)
+
+      await waitFor(() => expect(screen.getByText('src')).toBeInTheDocument())
+      fireEvent.click(screen.getByTitle('New file in src'))
+
+      const input = await screen.findByPlaceholderText('New file in src')
+      fireEvent.change(input, { target: { value: 'hello.txt' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      await waitFor(() => expect(createEntry).toHaveBeenCalledWith('/root/src/hello.txt', 'file'))
+    })
+
+    it('creates a new subfolder via the inline input', async () => {
+      render(<FileExplorer onSelectFile={vi.fn()} />)
+
+      await waitFor(() => expect(screen.getByText('src')).toBeInTheDocument())
+      fireEvent.click(screen.getByTitle('New folder in src'))
+
+      const input = await screen.findByPlaceholderText('New folder in src')
+      fireEvent.change(input, { target: { value: 'sub' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      await waitFor(() => expect(createEntry).toHaveBeenCalledWith('/root/src/sub', 'directory'))
+    })
+
+    it('cancels creation with Escape without calling the API', async () => {
+      render(<FileExplorer onSelectFile={vi.fn()} />)
+
+      await waitFor(() => expect(screen.getByText('src')).toBeInTheDocument())
+      fireEvent.click(screen.getByTitle('New file in src'))
+
+      const input = await screen.findByPlaceholderText('New file in src')
+      fireEvent.change(input, { target: { value: 'dropped.txt' } })
+      fireEvent.keyDown(input, { key: 'Escape' })
+
+      expect(createEntry).not.toHaveBeenCalled()
+      expect(screen.queryByPlaceholderText('New file in src')).not.toBeInTheDocument()
+    })
+
+    it('shows the create error when the API rejects the name', async () => {
+      ;(createEntry as any).mockRejectedValue(new Error('Name already exists'))
+      render(<FileExplorer onSelectFile={vi.fn()} />)
+
+      await waitFor(() => expect(screen.getByText('src')).toBeInTheDocument())
+      fireEvent.click(screen.getByTitle('New file in src'))
+
+      const input = await screen.findByPlaceholderText('New file in src')
+      fireEvent.change(input, { target: { value: 'readme.md' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      await waitFor(() => expect(screen.getByText('Name already exists')).toBeInTheDocument())
+    })
+
+    it('no longer renders the top-level + File / + Folder buttons', () => {
+      render(<FileExplorer onSelectFile={vi.fn()} />)
+
+      expect(screen.queryByRole('button', { name: '+ File' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '+ Folder' })).not.toBeInTheDocument()
+    })
+
+    it('reports the refreshed git status up after creating a file', async () => {
+      let statusCalls = 0
+      ;(getGitStatus as any).mockImplementation(async () => {
+        statusCalls++
+        return statusCalls === 1
+          ? { isRepo: true, entries: [] }
+          : { isRepo: true, entries: [{ index: '?', worktree: '?', path: 'src/new.txt' }] }
+      })
+      const onGitContext = vi.fn()
+
+      render(<FileExplorer onSelectFile={vi.fn()} onGitContext={onGitContext} />)
+
+      await waitFor(() => expect(screen.getByText('src')).toBeInTheDocument())
+      fireEvent.click(screen.getByTitle('New file in src'))
+      const input = await screen.findByPlaceholderText('New file in src')
+      fireEvent.change(input, { target: { value: 'new.txt' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      await waitFor(() => expect(createEntry).toHaveBeenCalledWith('/root/src/new.txt', 'file'))
+      // The tree refresh re-fetches git status and reports it up for the Git sidebar.
+      await waitFor(() => {
+        const statuses: Array<{ entries?: Array<{ path: string }> } | null | undefined> = onGitContext.mock.calls.map(c => c[1])
+        const reported = statuses.some(s => s?.entries?.some(e => e.path === 'src/new.txt') ?? false)
+        expect(reported).toBe(true)
+      })
+    })
+  })
+
+  it('offers a refresh button that bumps the shared tree/git counter', () => {
+    const onRefresh = vi.fn()
+    render(<FileExplorer onSelectFile={vi.fn()} onRefresh={onRefresh} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh working tree and git status' }))
+
+    expect(onRefresh).toHaveBeenCalledTimes(1)
   })
 })

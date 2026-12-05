@@ -220,7 +220,12 @@ const CloudCredentials = (): ReactElement => {
   return (
     <div className="tf-creds cloud-creds">
       <div className="tf-creds-header">
-        <span className="tf-opt-label">Cloud credentials</span>
+        <span className="sidebar-title-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M4.5 12.5h7.75a2.75 2.75 0 0 0 .5-5.45A4.25 4.25 0 0 0 4.6 6.3a3.1 3.1 0 0 0-.1 6.2z" />
+          </svg>
+        </span>
+        <span className="tf-creds-title">Cloud credentials</span>
         {status?.unlocked === true && (
           <span className="tf-chip add" title="Unlocked — ready to log in from the Terraform panel">
             ● unlocked
@@ -244,7 +249,7 @@ const CloudCredentials = (): ReactElement => {
         </>
       ) : (
         <div className="tf-creds-status">
-          <span className="tf-opt-label">Configured:</span>
+          <span className="tf-opt-label tf-creds-sublabel">Configured:</span>
           {configured.map(p => (
             <span key={p} className="tf-chip" title={`${CLOUD_PROVIDER_LABELS[p]} credentials are stored`}>
               {CLOUD_PROVIDER_LABELS[p]}

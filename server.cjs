@@ -882,30 +882,32 @@ app.delete('/api/roots', (req, res) => {
 // apply only ever applies that saved file (never -auto-approve).
 const TF_PLAN_FILE = 'tf.plan';
 
-// All commands run in text mode (the same output a Linux shell would show);
-// the UI streams it verbatim and parses only what it needs from that text.
+// All commands run in text mode (the same output a Linux shell would show).
+// Color is NOT suppressed: terraform emits ANSI styling even when piped, and
+// the UI renders it verbatim. Server-side parsers work on an ANSI-stripped
+// copy of the output (see stripAnsi), so machine-readable fields stay clean.
 const TF_COMMANDS = {
   fmt: ['fmt', '-recursive'],
-  validate: ['validate', '-no-color'],
-  plan: ['plan', '-input=false', '-no-color'],
+  validate: ['validate'],
+  plan: ['plan', '-input=false'],
   // Drift check: plan with -detailed-exitcode (0 = in sync, 2 = changes found).
   // Read-only.
-  drift: ['plan', '-input=false', '-no-color', '-detailed-exitcode'],
+  drift: ['plan', '-input=false', '-detailed-exitcode'],
   // Dependency graph of the configuration (DOT on stdout). Read-only.
-  graph: ['graph', '-no-color'],
-  init: ['init', '-input=false', '-no-color'],
-  output: ['output', '-no-color'],
-  'state-list': ['state', 'list', '-no-color'],
+  graph: ['graph'],
+  init: ['init', '-input=false'],
+  output: ['output'],
+  'state-list': ['state', 'list'],
   // Guarded apply flow, see TF_PLAN_FILE above.
-  'plan-file': ['plan', '-input=false', '-no-color'],
-  apply: ['apply', '-input=false', '-no-color', TF_PLAN_FILE],
-  version: ['version', '-no-color'],
-  'init-upgrade': ['init', '-input=false', '-no-color', '-upgrade'],
-  'workspace-list': ['workspace', 'list', '-no-color'],
+  'plan-file': ['plan', '-input=false'],
+  apply: ['apply', '-input=false', TF_PLAN_FILE],
+  version: ['version'],
+  'init-upgrade': ['init', '-input=false', '-upgrade'],
+  'workspace-list': ['workspace', 'list'],
   // Inspect the saved execution plan (terraform show tfplan).
-  'show-plan': ['show', '-no-color', TF_PLAN_FILE],
+  'show-plan': ['show', TF_PLAN_FILE],
   // Guarded destroy flow: save a destroy plan, then `apply` applies that file.
-  'plan-file-destroy': ['plan', '-input=false', '-no-color', '-destroy'],
+  'plan-file-destroy': ['plan', '-input=false', '-destroy'],
 };
 
 // Commands with client-supplied arguments (each argument validated separately).
@@ -1032,6 +1034,23 @@ function isValidTfAddress(addr) {
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+// --- ANSI handling -----------------------------------------------------------
+
+// Matches the escape sequences a terminal would consume: CSI (SGR color codes,
+// cursor movement), OSC (prompts/titles) and other two-byte escapes. Built from
+// code points so no control character appears in source (lint).
+const ANSI_ESCAPE_RE = new RegExp(
+  `${'\u001b'}(?:\\[[0-9;?]*[ -/]*[\\x40-\\x7e]|\\][^${'\u001b'}\u0007]*(?:\u0007|${'\u001b'}\\\\)|[@-Z\\\\-_])`,
+  'g',
+);
+
+// Strip ANSI escape sequences so parsers see exactly what a terminal displays.
+// Used only for machine-readable parsing (summaries, addresses, versions); the
+// raw output is kept verbatim for console rendering in the UI.
+function stripAnsi(text) {
+  return typeof text === 'string' ? text.replace(ANSI_ESCAPE_RE, '') : '';
 }
 
 // --- Plan summary from text-mode output --------------------------------------
@@ -1193,6 +1212,12 @@ function spawnCaptured(file, args, cwd, timeoutMs, env = process.env, onChunk, s
       timedOut = true;
       child.kill('SIGKILL');
     }, timeoutMs);
+    // Streaming decoders: a multi-byte UTF-8 character (box-drawing glyphs,
+    // arrows) can be split across two data events. Decoding each chunk in
+    // isolation would turn the tail into U+FFFD and corrupt the formatting;
+    // { stream: true } carries partial sequences over to the next chunk.
+    const stdoutDecoder = new TextDecoder('utf-8');
+    const stderrDecoder = new TextDecoder('utf-8');
     const capture = (d, isStderr) => {
       outputBytes += d.length;
       if (outputBytes > maxBytes) {
@@ -1200,7 +1225,8 @@ function spawnCaptured(file, args, cwd, timeoutMs, env = process.env, onChunk, s
         child.kill('SIGKILL');
         return;
       }
-      const s = d.toString();
+      const s = (isStderr ? stderrDecoder : stdoutDecoder).decode(d, { stream: true });
+      if (s === '') return; // only a partial character so far; the rest follows
       if (isStderr) stderr += s; else stdout += s;
       if (onChunk) onChunk(s);
     };
@@ -1212,6 +1238,14 @@ function spawnCaptured(file, args, cwd, timeoutMs, env = process.env, onChunk, s
     });
     child.on('close', code => {
       clearTimeout(timer);
+      // Flush any trailing partial sequence so the concatenated chunks always
+      // equal the final captured text (malformed output only).
+      for (const [decoder, isStderr] of [[stdoutDecoder, false], [stderrDecoder, true]]) {
+        const s = decoder.decode();
+        if (!s) continue;
+        if (isStderr) stderr += s; else stdout += s;
+        if (onChunk) onChunk(s);
+      }
       finish({ ...(tooLarge ? { error: 'output-too-large' } : {}), exitCode: code, timedOut, stdout, stderr });
     });
   });
@@ -1273,14 +1307,14 @@ function collectTfFiles(dir, depth, out) {
 // Build the argv for a command. Client-supplied arguments (opts) were already
 // validated by the endpoint handler; everything else is fixed server-side.
 function buildTfArgs(command, opts) {
-  if (command === 'state-show') return ['state', 'show', '-no-color', opts.address];
-  if (command === 'workspace-new') return ['workspace', 'new', '-no-color', opts.name];
-  if (command === 'workspace-select') return ['workspace', 'select', '-no-color', opts.name];
-  if (command === 'import') return ['import', '-input=false', '-no-color', opts.address, opts.importId];
-  if (command === 'state-mv') return ['state', 'mv', '-no-color', opts.srcAddress, opts.destAddress];
+  if (command === 'state-show') return ['state', 'show', opts.address];
+  if (command === 'workspace-new') return ['workspace', 'new', opts.name];
+  if (command === 'workspace-select') return ['workspace', 'select', opts.name];
+  if (command === 'import') return ['import', '-input=false', opts.address, opts.importId];
+  if (command === 'state-mv') return ['state', 'mv', opts.srcAddress, opts.destAddress];
   // -force: the UI already confirmed; without it state rm would prompt.
-  if (command === 'state-rm') return ['state', 'rm', '-input=false', '-no-color', '-force', opts.address];
-  if (command === 'console-eval') return ['console', '-no-color'];
+  if (command === 'state-rm') return ['state', 'rm', '-input=false', '-force', opts.address];
+  if (command === 'console-eval') return ['console'];
   const args = [...TF_COMMANDS[command]];
   if (opts.varFile && TF_VARFILE_COMMANDS.has(command)) args.push(`-var-file=${opts.varFile}`);
   if (Array.isArray(opts.backendConfig) && opts.backendConfig.length > 0) {
@@ -1544,10 +1578,14 @@ async function runTerraformCommand(command, dir, opts = {}, onChunk) {
     return { statusCode: 500, body: { error: 'Failed to run terraform', details: result.error } };
   }
 
+  // Parsers below work on the ANSI-stripped text; the raw output (with color)
+  // is what tfOutputText returns for console display.
+  const cleanStdout = stripAnsi(result.stdout);
+
   if (command === 'fmt') {
     // terraform fmt prints each file it changed (relative to cwd) on stdout.
     const changedFiles = [];
-    for (const line of result.stdout.split('\n')) {
+    for (const line of cleanStdout.split('\n')) {
       const name = line.trim();
       if (!name || changedFiles.length >= TF_MAX_FILES) continue;
       const full = path.resolve(dir, name);
@@ -1562,14 +1600,15 @@ async function runTerraformCommand(command, dir, opts = {}, onChunk) {
       }
     }
     const body = { command: 'fmt', exitCode: result.exitCode ?? 0, changedFiles };
-    if (result.stderr.trim()) body.error = result.stderr.trim();
+    // Stripped: this text is shown in a plain status line, not the log view.
+    if (result.stderr.trim()) body.error = stripAnsi(result.stderr).trim();
     return { statusCode: 200, body };
   }
 
   if (command === 'plan' || command === 'drift') {
     let parsed = null;
     try {
-      parsed = parsePlanText(result.stdout);
+      parsed = parsePlanText(cleanStdout);
     } catch {
       // unparseable output; the raw text below still shows what happened
     }
@@ -1594,7 +1633,7 @@ async function runTerraformCommand(command, dir, opts = {}, onChunk) {
   if (command === 'graph') {
     let graph = { nodes: [], edges: [] };
     try {
-      graph = parseTfGraphDot(result.stdout);
+      graph = parseTfGraphDot(cleanStdout);
     } catch {
       // unparseable DOT; the raw output below is still returned
     }
@@ -1613,7 +1652,7 @@ async function runTerraformCommand(command, dir, opts = {}, onChunk) {
 
   if (command === 'state-list') {
     const addresses = [];
-    for (const line of result.stdout.split('\n')) {
+    for (const line of cleanStdout.split('\n')) {
       const addr = line.trim();
       if (!addr) continue;
       if (addresses.length >= TF_MAX_STATE_ADDRESSES) break;
@@ -1633,8 +1672,8 @@ async function runTerraformCommand(command, dir, opts = {}, onChunk) {
 
   if (command === 'version') {
     // Text mode: "Terraform v1.9.8" / "on linux_amd64".
-    const vm = result.stdout.match(/^Terraform (v[\d][\w.-]*)/m);
-    const pm = result.stdout.match(/^on (\S+)/m);
+    const vm = cleanStdout.match(/^Terraform (v[\d][\w.-]*)/m);
+    const pm = cleanStdout.match(/^on (\S+)/m);
     return {
       statusCode: 200,
       body: {
@@ -1650,7 +1689,7 @@ async function runTerraformCommand(command, dir, opts = {}, onChunk) {
 
   if (command === 'workspace-list') {
     const workspaces = [];
-    for (const line of result.stdout.split('\n')) {
+    for (const line of cleanStdout.split('\n')) {
       let name = line.trim();
       if (!name) continue;
       let current = false;

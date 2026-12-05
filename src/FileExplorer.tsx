@@ -28,6 +28,10 @@ type FileExplorerProps = {
   requestedRoot?: string | null
   onEntryRenamed?: (oldPath: string, newPath: string) => void
   onEntryDeleted?: (path: string) => void
+  // Manual refresh from the tree's header row: re-fetches this folder's listing
+  // and git status here, and bumps the shared counter so the right-hand Git
+  // sidebar re-reads its branches/history too.
+  onRefresh?: () => void
   externalRefresh?: number
   // Report the browsed folder + its git status up so App can render the
   // dedicated right-hand Git sidebar independently of this tree.
@@ -76,6 +80,9 @@ const TreeNode = ({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [actionError, setActionError] = useState('')
+  // Inline "new file/folder" input for this folder; null when not creating.
+  const [creating, setCreating] = useState<{ type: 'file' | 'directory'; name: string } | null>(null)
+  const createBusyRef = useRef(false)
   // Git status of this directory (for badges on its children); empty when the
   // folder is not inside a repository or has no changes.
   const [statusBadges, setStatusBadges] = useState<Map<string, GitBadge[]>>(new Map())
@@ -144,8 +151,76 @@ const TreeNode = ({
     }
   }
 
+  const toggle = async () => {
+    if (expanded) {
+      setExpanded(false)
+      return
+    }
+    setExpanded(true)
+    if (children !== null || loading) return
+    setLoading(true)
+    setError('')
+    try {
+      setChildren(sortEntries(await listDir(entry.path)))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load folder')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Open the inline name input inside this folder (expanding it first if needed).
+  const startCreate = (type: 'file' | 'directory') => {
+    setActionError('')
+    setCreating({ type, name: '' })
+    if (!expanded) void toggle()
+  }
+
+  // Enter or blur commits; Escape cancels. The input is removed as soon as the
+  // commit starts so a follow-up event cannot create twice.
+  const commitCreate = async () => {
+    const current = creating
+    if (current === null || createBusyRef.current) return
+    const name = current.name.trim()
+    setCreating(null)
+    if (name === '') return
+    createBusyRef.current = true
+    try {
+      await createEntry(joinPath(entry.path, name), current.type)
+      actions.bumpRefresh()
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Create failed')
+    } finally {
+      createBusyRef.current = false
+    }
+  }
+
+  const cancelCreate = () => setCreating(null)
+
   const rowActions = (
     <span className="tree-row-actions">
+      {entry.isDirectory && (
+        <>
+          <button
+            title={`New file in ${entry.name}`}
+            onClick={e => {
+              e.stopPropagation()
+              startCreate('file')
+            }}
+          >
+            +📄
+          </button>
+          <button
+            title={`New folder in ${entry.name}`}
+            onClick={e => {
+              e.stopPropagation()
+              startCreate('directory')
+            }}
+          >
+            +📁
+          </button>
+        </>
+      )}
       <button
         title="Rename"
         onClick={e => {
@@ -184,24 +259,6 @@ const TreeNode = ({
     )
   }
 
-  const toggle = async () => {
-    if (expanded) {
-      setExpanded(false)
-      return
-    }
-    setExpanded(true)
-    if (children !== null || loading) return
-    setLoading(true)
-    setError('')
-    try {
-      setChildren(sortEntries(await listDir(entry.path)))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load folder')
-    } finally {
-      setLoading(false)
-    }
-  }
-
   return (
     <div>
       <div className={`folder ${expanded ? 'expanded' : ''}`} onClick={() => void toggle()}>
@@ -213,6 +270,23 @@ const TreeNode = ({
       {actionError && <div className="tree-status error">{actionError}</div>}
       {expanded && (
         <div className="children">
+          {creating !== null && (
+            <div className="tree-create-row">
+              <span className="file-icon">{creating.type === 'directory' ? '📁' : '📄'}</span>
+              <input
+                autoFocus
+                value={creating.name}
+                placeholder={`New ${creating.type === 'directory' ? 'folder' : 'file'} in ${entry.name}`}
+                aria-label={`New ${creating.type === 'directory' ? 'folder' : 'file'} name`}
+                onChange={e => setCreating({ ...creating, name: e.target.value })}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') void commitCreate()
+                  else if (e.key === 'Escape') cancelCreate()
+                }}
+                onBlur={() => void commitCreate()}
+              />
+            </div>
+          )}
           {loading && <div className="tree-status">Loading…</div>}
           {error && <div className="tree-status error">{error}</div>}
           {!loading && !error && children?.map(child => (
@@ -243,6 +317,7 @@ const FileExplorer = ({
   requestedRoot,
   onEntryRenamed,
   onEntryDeleted,
+  onRefresh,
   externalRefresh,
   onGitContext
 }: FileExplorerProps): ReactElement => {
@@ -270,7 +345,6 @@ const FileExplorer = ({
   const [replaceSummary, setReplaceSummary] = useState('')
 
   const [refreshKey, setRefreshKey] = useState(0)
-  const [actionError, setActionError] = useState('')
 
   // A path the server refused as outside its allowed roots; "Open this folder"
   // asks the backend to allow it (POST /api/roots), then retries the load.
@@ -437,20 +511,6 @@ const FileExplorer = ({
     void loadRoot(trimmed)
   }
 
-  const handleCreate = async (type: 'file' | 'directory') => {
-    const label = type === 'file' ? 'New file name:' : 'New folder name:'
-    const name = window.prompt(`${label} (in ${requestedPath})`)
-    if (!name || !name.trim()) return
-    setActionError('')
-    try {
-      await createEntry(joinPath(requestedPath, name.trim()), type)
-      void loadRoot(requestedPath)
-      bumpRefresh()
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Create failed')
-    }
-  }
-
   const handleResultClick = (result: SearchResult) => {
     if (result.isDirectory) {
       loadPath(result.path)
@@ -537,13 +597,6 @@ const FileExplorer = ({
         </div>
       )}
 
-      <div className="path-bar tree-actions">
-        <button onClick={() => void handleCreate('file')}>+ File</button>
-        <button onClick={() => void handleCreate('directory')}>+ Folder</button>
-      </div>
-
-      {actionError && <div className="tree-status error">{actionError}</div>}
-
       {recentFiles !== undefined && recentFiles.length > 0 && (
         <div className="recent-section">
           <div className="recent-header">
@@ -574,7 +627,20 @@ const FileExplorer = ({
         </div>
       )}
 
-      <div className="root-path">Root: {requestedPath}</div>
+      <div className="root-path">
+        <span title={requestedPath}>Root: {requestedPath}</span>
+        {onRefresh && (
+          <button
+            type="button"
+            className="tree-refresh-btn"
+            onClick={onRefresh}
+            title="Refresh the file tree and Git status"
+            aria-label="Refresh working tree and git status"
+          >
+            ↻
+          </button>
+        )}
+      </div>
 
       {roots !== null && roots.roots.length > 0 && (
         <div className="roots-section">

@@ -33,7 +33,14 @@ describe('Terraform log in the application', () => {
     vi.mocked(runTerraform).mockResolvedValue({ command: 'workspace-list', exitCode: 0, timedOut: false, workspaces: [], output: '' })
     vi.mocked(runTerraformStream).mockImplementation((command, _dir, handlers) => {
       queueMicrotask(() => {
-        handlers.onChunk?.(`Output from ${command}`)
+        if (command === 'validate') {
+          // Colored output split across two chunks; the SGR reset is cut at
+          // the chunk boundary to prove streaming reassembly.
+          handlers.onChunk?.('\u001b[32m\u001b[1mSuccess!\u001b[0')
+          handlers.onChunk?.('m The configuration is valid.\n')
+        } else {
+          handlers.onChunk?.(`Output from ${command}`)
+        }
         if (command === 'fmt') handlers.onDone?.({ command, exitCode: 0, changedFiles: [] })
         else if (command === 'plan') handlers.onDone?.({ command, exitCode: 0, timedOut: false, output: 'Output from plan', previewId: null, summary: null })
         else if (command === 'init' || command === 'validate') handlers.onDone?.({ command, exitCode: 0, timedOut: false, output: `Output from ${command}` })
@@ -59,7 +66,15 @@ describe('Terraform log in the application', () => {
 
     for (const [button, command] of [['Init', 'init'], ['Format', 'fmt'], ['Validate', 'validate'], ['Plan', 'plan']]) {
       fireEvent.click(screen.getByRole('button', { name: button }))
-      await waitFor(() => expect(container.querySelector('.tf-live-log')).toHaveTextContent(`Output from ${command}`))
+      const expected = command === 'validate' ? 'Success! The configuration is valid.' : `Output from ${command}`
+      await waitFor(() => expect(container.querySelector('.tf-live-log')).toHaveTextContent(expected))
+      if (command === 'validate') {
+        // ANSI styling renders as spans; the visible text stays clean even
+        // though an escape sequence was split across two streamed chunks.
+        const log = container.querySelector('.tf-live-log')!
+        expect(log.querySelector('span.tf-ansi-green')).not.toBeNull()
+        expect(log.textContent).not.toContain('\u001b')
+      }
       await waitFor(() => expect(screen.getByRole('button', { name: button })).toBeEnabled())
     }
     fireEvent.click(screen.getByRole('button', { name: 'Log' }))

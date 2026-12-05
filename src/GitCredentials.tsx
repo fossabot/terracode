@@ -209,7 +209,14 @@ const GitCredentials = (): ReactElement => {
   return (
     <div className="tf-creds git-creds">
       <div className="tf-creds-header">
-        <span className="tf-opt-label">Git credentials</span>
+        <span className="sidebar-title-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="#fff" strokeWidth="1.6" strokeLinecap="round">
+            <circle cx="5.6" cy="10.4" r="2.7" />
+            <path d="M7.5 8.5L13 3" />
+            <path d="M10.6 5.4l1.9 1.9" />
+          </svg>
+        </span>
+        <span className="tf-creds-title">Git credentials</span>
         {status?.unlocked === true && (
           <span className="tf-chip add" title="Unlocked — git push/pull/fetch use the stored credentials">
             ● unlocked
@@ -234,7 +241,7 @@ const GitCredentials = (): ReactElement => {
         </>
       ) : (
         <div className="tf-creds-status">
-          <span className="tf-opt-label">Configured:</span>
+          <span className="tf-opt-label tf-creds-sublabel">Configured:</span>
           {configured.map(p => (
             <span key={p} className="tf-chip" title={`${GIT_CRED_PROVIDER_LABELS[p as GitCredProvider]} credentials are stored`}>
               {GIT_CRED_PROVIDER_LABELS[p as GitCredProvider]}

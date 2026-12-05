@@ -22,5 +22,8 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  // The drift-parser performance spec spawns child processes and uses esbuild;
+  // Node types are intentionally not part of the browser app's type program.
+  "exclude": ["src/tfStatusPerf.test.ts"]
 }
