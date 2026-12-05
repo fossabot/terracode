@@ -95,12 +95,13 @@ function saveShowDriftDetails(on: boolean): void {
 }
 
 // Glyph + wording per drift action, matching the badge symbols (+ ~ ↻ −).
-const DRIFT_GLYPHS = { add: '+', update: '~', destroy: '−', replace: '↻' } as const
+const DRIFT_GLYPHS = { add: '+', update: '~', destroy: '−', replace: '↻', read: '◌' } as const
 const DRIFT_ACTION_LABELS = {
   add: 'will be created',
   update: 'will be updated in-place',
   destroy: 'will be destroyed',
   replace: 'must be replaced',
+  read: 'will be read (data source)',
 } as const
 
 // Failed checks are status feedback, not results: they auto-dismiss so a stale
@@ -1327,10 +1328,20 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
               ×
             </button>
           </div>
-          {driftParsed.resources.length === 0 ? (
+          {drift.status === 'ok' && driftParsed.resources.length === 0 ? (
             <p className="tf-drift-details-ok">No changes detected — the configuration matches the cloud state.</p>
           ) : (
             <>
+              {/* An empty or partially parsed breakdown does not prove the absence
+                  of changes: say so and keep the raw plan output available. */}
+              {(driftParsed.resources.length === 0 || driftParsed.partial === true) && (
+                <p className="tf-drift-details-incomplete">
+                  {driftParsed.resources.length === 0
+                    ? 'The check reported changes, but their details could not be parsed from the plan output.'
+                    : 'Some of the plan output could not be parsed — the breakdown below may be incomplete.'}{' '}
+                  The full output is shown underneath.
+                </p>
+              )}
               {driftParsed.planLine !== undefined && <p className="tf-drift-details-plan">{driftParsed.planLine}</p>}
               <ul className="tf-drift-resources">
                 {driftParsed.resources.map(r => (
@@ -1367,6 +1378,12 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
                   </li>
                 ))}
               </ul>
+              {(driftParsed.resources.length === 0 || driftParsed.partial === true) && (
+                <details className="tf-drift-raw">
+                  <summary>Raw plan output</summary>
+                  <pre>{drift.output}</pre>
+                </details>
+              )}
             </>
           )}
         </div>

@@ -186,4 +186,167 @@ describe('parseDriftDetails', () => {
     ].join('\n')
     expect(parseDriftDetails(colored)).toEqual(parseDriftDetails(plain))
   })
+
+  it('keeps attributes inside their own resource across nested blocks', () => {
+    const output = [
+      '  # aws_security_group.web will be updated in-place',
+      '  ~ resource "aws_security_group" "web" {',
+      '      ~ description = "old" -> "new"',
+      '      ingress {',
+      '          from_port = 80',
+      '          to_port   = 80',
+      '        }',
+      '      ~ tags = { "Env" = "dev" } -> { "Env" = "prod" }',
+      '    }',
+      '',
+      '  # aws_instance.web will be created',
+      '  + resource "aws_instance" "web" {',
+      '      + ami = "ami-1"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources).toHaveLength(2)
+    // The nested ingress block must not end the security group early, and its
+    // unchanged context lines are not attributes.
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '~', attr: 'description', from: '"old"', to: '"new"' },
+      { op: '~', attr: 'tags', from: '{ "Env" = "dev" }', to: '{ "Env" = "prod" }' },
+    ])
+    expect(parsed.resources[1].changes).toEqual([{ op: '+', attr: 'ami', to: '"ami-1"' }])
+  })
+
+  it('stops collecting attributes when the resource block ends', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      + ami = "ami-1"',
+      '    }',
+      '',
+      'Terraform will perform the following actions:',
+      '',
+      '      + orphaned = "value"',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources).toHaveLength(1)
+    // The line after the closing brace belongs to no resource.
+    expect(parsed.resources[0].changes).toEqual([{ op: '+', attr: 'ami', to: '"ami-1"' }])
+  })
+
+  it('resets the active resource at the plan summary and Changes to Outputs', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      + ami = "ami-1"',
+      '    }',
+      '',
+      'Changes to Outputs:',
+      '  ~ bucket_name = "old" -> "new"',
+      '',
+      'Plan: 0 to add, 1 to change, 0 to destroy.',
+      '',
+      '      + leaked = "value"',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources).toHaveLength(1)
+    // Output changes and post-summary lines never attach to the last resource.
+    expect(parsed.resources[0].changes).toEqual([{ op: '+', attr: 'ami', to: '"ami-1"' }])
+    expect(parsed.planLine).toBe('Plan: 0 to add, 1 to change, 0 to destroy.')
+  })
+
+  it('parses quoted map keys and nested attribute paths', () => {
+    const output = [
+      '  # aws_s3_bucket.logs will be updated in-place',
+      '  ~ resource "aws_s3_bucket" "logs" {',
+      `      ~ tags["Env"]        = "dev" -> "prod"`,
+      '      ~ metadata.0.owner   = "alice" -> "bob"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '~', attr: 'tags["Env"]', from: '"dev"', to: '"prod"' },
+      { op: '~', attr: 'metadata.0.owner', from: '"alice"', to: '"bob"' },
+    ])
+  })
+
+  it('keeps the same attribute name in different nested blocks separate', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      root_block_device {',
+      '          ~ volume_size = 8 -> 20',
+      '        }',
+      '      ebs_block_device {',
+      '          ~ volume_size = 10 -> 30',
+      '        }',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '~', attr: 'volume_size', from: '8', to: '20' },
+      { op: '~', attr: 'volume_size', from: '10', to: '30' },
+    ])
+  })
+
+  it('splits arrows outside quoted values only, including escaped quotes', () => {
+    const output = [
+      '  # aws_db_instance.db will be updated in-place',
+      `      ~ script = "echo 'a -> b'" -> "echo 'c -> d'"`,
+      `      ~ note   = "say \\"hi\\" -> bye" -> "done"`,
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '~', attr: 'script', from: `"echo 'a -> b'"`, to: `"echo 'c -> d'"` },
+      { op: '~', attr: 'note', from: '"say \\"hi\\" -> bye"', to: '"done"' },
+    ])
+  })
+
+  it('classifies data-source reads explicitly instead of as in-place updates', () => {
+    const output = [
+      '  # data.aws_ami.latest will be read',
+      '  + resource "data" "aws_ami" "latest" {',
+      '      + id = "ami-1"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources).toEqual([
+      { address: 'data.aws_ami.latest', action: 'read', changes: [{ op: '+', attr: 'id', to: '"ami-1"' }] },
+    ])
+  })
+
+  it('marks unknown actions as partial instead of guessing an update', () => {
+    const output = [
+      '  # aws_instance.web will be refreshed',
+      '  ~ resource "aws_instance" "web" {',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBe(true)
+    // The unknown construct is not presented as a confident in-place update.
+    expect(parsed.resources[0].action).toBe('update')
+  })
+
+  it('marks unrecognized change lines as partial', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      + some weird construct here',
+      '      + ami = "ami-1"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBe(true)
+    expect(parsed.resources[0].changes).toEqual([{ op: '+', attr: 'ami', to: '"ami-1"' }])
+  })
+
+  it('does not mark fully understood plans as partial', () => {
+    const output = [
+      '  # aws_instance.web will be created',
+      '  + resource "aws_instance" "web" {',
+      '      + ami = "ami-1"',
+      '    }',
+      '',
+      'Plan: 1 to add, 0 to change, 0 to destroy.',
+    ].join('\n')
+    expect(parseDriftDetails(output).partial).toBeUndefined()
+  })
 })
