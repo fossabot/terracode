@@ -157,4 +157,67 @@ describe('drift details breakdown', () => {
     const raw = screen.getByText('Raw plan output')
     expect(raw).toBeInTheDocument()
   })
+
+  it('shows a resource heredoc value with its body and keeps following attributes', async () => {
+    // Real terraform shape: a heredoc whose body contains "}" must not close the
+    // resource, and the attribute after the terminator stays visible.
+    await runDriftCheck(
+      [
+        '  # local_file.script will be created',
+        '  + resource "local_file" "script" {',
+        '      + content              = <<-EOT',
+        '            #!/bin/bash',
+        '            if [ "$x" == "}" ]; then',
+        '              echo "brace } inside heredoc"',
+        '            fi',
+        '        EOT',
+        '      + filename             = "/tmp/out.sh"',
+        '    }',
+      ].join('\n'),
+      true,
+    )
+    expect(await screen.findByText('local_file.script')).toBeInTheDocument()
+    // The heredoc attribute and the one after it are both rendered…
+    expect(screen.getByText('content')).toBeInTheDocument()
+    expect(screen.getByText('filename')).toBeInTheDocument()
+    // …and the multiline body content remains accessible in the parsed detail.
+    expect(screen.getByText(/brace \} inside heredoc/)).toBeInTheDocument()
+    expect(screen.queryByText(/No changes detected/)).not.toBeInTheDocument()
+  })
+
+  it('keeps a multiline output value accessible and never shows the clean message', async () => {
+    await runDriftCheck(
+      [
+        'Changes to Outputs:',
+        '  + script_out = <<-EOT',
+        '        line one',
+        '        }',
+        '        line three',
+        '    EOT',
+        '',
+        'Plan: 0 to add, 0 to change, 0 to destroy.',
+      ].join('\n'),
+      true,
+    )
+    expect(await screen.findByText('script_out')).toBeInTheDocument()
+    // The multiline body stays accessible through the parsed detail…
+    expect(screen.getByText(/line three/)).toBeInTheDocument()
+    // …and an output-only plan is never presented as a clean state.
+    expect(screen.queryByText(/No changes detected/)).not.toBeInTheDocument()
+  })
+
+  it('exposes raw output for an unterminated heredoc', async () => {
+    await runDriftCheck(
+      [
+        '  # local_file.script will be created',
+        '  + resource "local_file" "script" {',
+        '      + content = <<-EOT',
+        '            never terminated',
+      ].join('\n'),
+      true,
+    )
+    // The incomplete heredoc flags partial, so the raw plan output is offered.
+    expect(await screen.findByText(/could not be parsed/)).toBeInTheDocument()
+    expect(screen.getByText('Raw plan output')).toBeInTheDocument()
+  })
 })

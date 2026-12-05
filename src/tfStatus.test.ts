@@ -460,4 +460,149 @@ describe('parseDriftDetails', () => {
     expect(parsed.partial).toBe(true)
     expect(parsed.outputChanges).toEqual([{ op: '~', attr: 'bucket_name', from: '"old"', to: '"new"' }])
   })
+
+  it('preserves a resource heredoc value and keeps following attributes attached', () => {
+    // Real terraform 1.9.8 shape: the heredoc body contains a standalone "}"
+    // that must not close the resource, plus attributes after the terminator.
+    const output = [
+      'Terraform will perform the following actions:',
+      '',
+      '  # local_file.script will be created',
+      '  + resource "local_file" "script" {',
+      '      + content              = <<-EOT',
+      '            #!/bin/bash',
+      '            echo "hello"',
+      '            if [ "$x" == "}" ]; then',
+      '              echo "brace } inside heredoc"',
+      '            fi',
+      '        EOT',
+      '      + filename             = "/tmp/out.sh"',
+      '      + file_permission      = "0777"',
+      '    }',
+      '',
+      'Plan: 1 to add, 0 to change, 0 to destroy.',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBeUndefined()
+    expect(parsed.resources).toHaveLength(1)
+    // The full multiline value is preserved and the resource stays open: the
+    // attributes after the terminator are still attached to it.
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '+', attr: 'content', to: '<<-EOT\n            #!/bin/bash\n            echo "hello"\n            if [ "$x" == "}" ]; then\n              echo "brace } inside heredoc"\n            fi' },
+      { op: '+', attr: 'filename', to: '"/tmp/out.sh"' },
+      { op: '+', attr: 'file_permission', to: '"0777"' },
+    ])
+  })
+
+  it('does not treat heredoc body lines as headers, sections or attributes', () => {
+    // A heredoc body that mimics plan structure must stay opaque.
+    const output = [
+      '  # local_file.x will be created',
+      '  + resource "local_file" "x" {',
+      '      + content = <<-EOT',
+      '  # fake_resource.y will be created',
+      'Changes to Outputs:',
+      '      + leaked = "value"',
+      '        }',
+      '    EOT',
+      '      + after = "kept"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBeUndefined()
+    // Only the real attribute after the terminator is captured; nothing inside
+    // the body leaked into resources, outputs or the plan line.
+    expect(parsed.resources).toHaveLength(1)
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '+', attr: 'content', to: '<<-EOT\n  # fake_resource.y will be created\nChanges to Outputs:\n      + leaked = "value"\n        }' },
+      { op: '+', attr: 'after', to: '"kept"' },
+    ])
+    expect(parsed.outputChanges).toBeUndefined()
+    expect(parsed.planLine).toBeUndefined()
+  })
+
+  it('preserves a multiline heredoc output value in mixed plans', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      + ami = "ami-1"',
+      '    }',
+      '',
+      'Changes to Outputs:',
+      '  + script_out = <<-EOT',
+      '        line one',
+      '        }',
+      '        line three',
+      '    EOT',
+      '',
+      'Plan: 0 to add, 1 to change, 0 to destroy.',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBeUndefined()
+    expect(parsed.resources[0].changes).toEqual([{ op: '+', attr: 'ami', to: '"ami-1"' }])
+    // The output heredoc keeps its full body, including the "}" line.
+    expect(parsed.outputChanges).toEqual([
+      { op: '+', attr: 'script_out', to: '<<-EOT\n        line one\n        }\n        line three' },
+    ])
+  })
+
+  it('marks an unterminated heredoc as partial and keeps the raw output accessible', () => {
+    const output = [
+      '  # local_file.script will be created',
+      '  + resource "local_file" "script" {',
+      '      + content = <<-EOT',
+      '            never terminated',
+      '            still going',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    // No terminator before end of output: incomplete construct.
+    expect(parsed.partial).toBe(true)
+    // The truncated heredoc change is dropped rather than shown half-built, but
+    // the resource itself is still reported.
+    expect(parsed.resources).toHaveLength(1)
+    expect(parsed.resources[0].changes).toEqual([])
+  })
+
+  it('resumes parsing after a heredoc terminator within the same resource', () => {
+    // Two heredocs back to back, then a normal attribute: state must reset
+    // cleanly at each terminator.
+    const output = [
+      '  # local_file.x will be created',
+      '  + resource "local_file" "x" {',
+      '      + first  = <<-EOT',
+      '            body one',
+      '        EOT',
+      '      + second = <<-EOT',
+      '            body two',
+      '        EOT',
+      '      + third  = "plain"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBeUndefined()
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '+', attr: 'first', to: '<<-EOT\n            body one' },
+      { op: '+', attr: 'second', to: '<<-EOT\n            body two' },
+      { op: '+', attr: 'third', to: '"plain"' },
+    ])
+  })
+
+  it('supports the non-indenting <<HEREDOC form as well', () => {
+    const output = [
+      '  # local_file.x will be created',
+      '  + resource "local_file" "x" {',
+      '      + content = <<EOT',
+      'body line }',
+      'EOT',
+      '      + after = "kept"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBeUndefined()
+    // The exact opening token terraform printed ("<<EOT", no dash) is preserved.
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '+', attr: 'content', to: '<<EOT\nbody line }' },
+      { op: '+', attr: 'after', to: '"kept"' },
+    ])
+  })
 })

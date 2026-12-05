@@ -206,6 +206,36 @@ function toDriftChange(scanned: { op: '+' | '~' | '-'; attr: string; value: stri
     : { op: scanned.op, attr: scanned.attr, from: scanned.value.slice(0, arrow), to: scanned.value.slice(arrow + 4) }
 }
 
+// A heredoc value opens with "<<MARKER" or "<<-MARKER" (the "-" allows the
+// terminator to be indented). Terraform renders it across several lines:
+//   + content = <<-EOT
+//         body line
+//     EOT
+// The body must not be interpreted as plan structure — a "}" inside it cannot
+// close the resource, and its lines are neither headers nor attributes. This
+// matches the opening marker only at the end of a scanned change value. Group 1
+// captures the full opening token ("<<-EOT" / "<<EOT") so the preserved value
+// keeps terraform's exact form; group 2 is just the marker name.
+const HEREDOC_OPEN_RE = /(<<-?[A-Za-z_][A-Za-z0-9_]*)\s*$/
+
+// True when `line` is the terminator of the heredoc opened with `marker`: the
+// trimmed line equals the marker exactly (terraform indents it, "<<-" permits
+// that). Returns false for empty lines and near-misses.
+function isHeredocTerminator(line: string, marker: string): boolean {
+  return line.trim() === marker
+}
+
+// Extracts the heredoc opening token ("<<-EOT" / "<<EOT") and its marker name
+// from a scanned change value when the value opens one. Returns null for
+// ordinary values. The token is at the end of the value because terraform
+// prints nothing after the opening tag.
+function heredocOpenOf(value: string): { open: string; marker: string } | null {
+  const m = HEREDOC_OPEN_RE.exec(value)
+  if (m === null) return null
+  // The marker name is the token without its "<<-" / "<<" prefix.
+  return { open: m[1], marker: m[1].replace(/^<<-?/, '') }
+}
+
 export function parseDriftDetails(output: string): DriftDetails {
   const resources: DriftResource[] = []
   const outputChanges: DriftChange[] = []
@@ -222,7 +252,38 @@ export function parseDriftDetails(output: string): DriftDetails {
   // lines are parsed into outputChanges instead of being dropped or attached to
   // the last resource.
   let inOutputs = false
-  for (const raw of stripAnsi(output).split('\n')) {
+  // Heredoc state: when non-null we are inside a multiline string body opened by
+  // `heredocMarker`. Body lines are skipped wholesale — they never affect brace
+  // depth, headers, section boundaries or attribute parsing — until the matching
+  // terminator line arrives. `heredocBody` accumulates the value so a fully
+  // captured heredoc can be preserved; an unterminated one flags partial.
+  let heredocMarker: string | null = null
+  let heredocBody = ''
+  // The change waiting for its heredoc body to finish (resource or output list).
+  // Set when a change value opens a heredoc; finalized on the terminator line.
+  let pendingHeredoc: { into: DriftChange[]; change: DriftChange; open: string } | null = null
+  const lines = stripAnsi(output).split('\n')
+  for (let li = 0; li < lines.length; li++) {
+    const raw = lines[li]
+    // Inside a heredoc body: only look for the terminator. Everything else is
+    // opaque string content, so braces/quotes/headers in it are ignored.
+    if (heredocMarker !== null) {
+      if (isHeredocTerminator(raw, heredocMarker)) {
+        // Heredoc fully captured: preserve the complete multiline value. The
+        // body is joined with newlines; terraform's exact opening token is kept
+        // so the value reads as it was printed ("<<-EOT" or "<<EOT").
+        if (pendingHeredoc !== null) {
+          pendingHeredoc.change.to = `${pendingHeredoc.open}\n${heredocBody}`
+          pendingHeredoc.into.push(pendingHeredoc.change)
+          pendingHeredoc = null
+        }
+        heredocMarker = null
+        heredocBody = ''
+      } else {
+        heredocBody += (heredocBody === '' ? '' : '\n') + raw
+      }
+      continue
+    }
     const header = DRIFT_HEADER_RE.exec(raw)
     if (header !== null) {
       const phrase = header[2].toLowerCase()
@@ -266,8 +327,17 @@ export function parseDriftDetails(output: string): DriftDetails {
     if (inOutputs) {
       // Output changes are parsed separately and kept, never silently dropped.
       const scanned = scanPlanLine(raw)
-      if (scanned !== null && scanned.kind === 'change') outputChanges.push(toDriftChange(scanned))
-      else if (/^\s*[+~-]\s/.test(raw)) partial = true
+      if (scanned !== null && scanned.kind === 'change') {
+        const open = heredocOpenOf(scanned.value)
+        if (open !== null) {
+          // Heredoc output value: hold the change until its body is captured.
+          pendingHeredoc = { into: outputChanges, change: toDriftChange({ ...scanned, value: '' }), open: open.open }
+          heredocMarker = open.marker
+          heredocBody = ''
+        } else {
+          outputChanges.push(toDriftChange(scanned))
+        }
+      } else if (/^\s*[+~-]\s/.test(raw)) partial = true
       continue
     }
     if (current === null) continue
@@ -288,7 +358,23 @@ export function parseDriftDetails(output: string): DriftDetails {
       if (scanned === null && /^\s*[+~-]\s/.test(raw) && !RESOURCE_DECL_RE.test(raw)) partial = true
       continue
     }
+    const open = heredocOpenOf(scanned.value)
+    if (open !== null) {
+      // Heredoc attribute value: hold the change until its body is captured so
+      // the resource block stays open across the multiline string.
+      pendingHeredoc = { into: current.changes, change: toDriftChange({ ...scanned, value: '' }), open: open.open }
+      heredocMarker = open.marker
+      heredocBody = ''
+      continue
+    }
     current.changes.push(toDriftChange(scanned))
+  }
+  // An unterminated heredoc (no terminator before end of output) is an
+  // incomplete construct: flag partial so the raw output stays available, and
+  // drop the pending change rather than presenting a truncated value.
+  if (heredocMarker !== null) {
+    partial = true
+    pendingHeredoc = null
   }
   const details: DriftDetails = { resources, planLine }
   if (outputChanges.length > 0) details.outputChanges = outputChanges
