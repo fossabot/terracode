@@ -5560,6 +5560,10 @@ describe('terminal (/api/terminal/*)', () => {
     for (const s of await listSessions()) {
       if (s.state !== 'closed') await request(app).post(`/api/terminal/sessions/${s.id}/close`).set('Host', TERM_HOST).set('X-TerraCode-Token', TOKEN)
     }
+    await vi.waitFor(async () => {
+      const live = (await listSessions()).filter(s => s.state === 'starting' || s.state === 'running')
+      expect(live).toHaveLength(0)
+    }, { timeout: 5000 })
   }
 
   it('status reports availability without a token and validates origin/host', async () => {
@@ -5780,8 +5784,12 @@ describe('terminal (/api/terminal/*)', () => {
     expect(fifth.status).toBe(409)
     expect(fifth.body.error).toContain('Session limit')
 
-    // Closing one frees its slot for a new session.
+    // Closing finalizes asynchronously; wait until the slot is actually free.
     await authedTerm(request(app).post(`/api/terminal/sessions/${ids[0]}/close`))
+    await vi.waitFor(async () => {
+      const closed = (await listSessions()).find(s => s.id === ids[0])
+      expect(closed?.state).toBe('closed')
+    }, { timeout: 5000 })
     const sixth = await authedTerm(request(app).post('/api/terminal/sessions').set('Content-Type', 'application/json').send({ path: root }))
     expect(sixth.status).toBe(201)
     await closeAll()
