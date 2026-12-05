@@ -6060,8 +6060,9 @@ describe('terminal cleanup before server exit (isolated process)', () => {
     // A subshell that ignores SIGHUP and idles: SIGHUP alone cannot kill it, so
     // its death proves the SIGKILL escalation ran. (sleep 30 keeps it alive well
     // past the assertion window if cleanup failed — no natural expiry false pass.)
+    // Publish the PID atomically so the readiness marker cannot appear empty.
     const inputRes = await fetch(`${url}/api/terminal/sessions/${created.id}/input`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TerraCode-Token': token }, body: JSON.stringify({ data: `(trap '' HUP; sleep 30) & echo $! > ${dir}/.hup-child.pid\n` })
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TerraCode-Token': token }, body: JSON.stringify({ data: `(trap '' HUP; sleep 30) & echo $! > ${dir}/.hup-child.pid.tmp && mv ${dir}/.hup-child.pid.tmp ${dir}/.hup-child.pid\n` })
     })
     expect(inputRes.status).toBe(200)
     await waitForMarker(path.join(dir, '.hup-child.pid'))
