@@ -5688,7 +5688,7 @@ describe('terminal (/api/terminal/*)', () => {
     try {
       // Start a background child in the shell; it outlives the shell itself.
       await authedTerm(request(app).post(`/api/terminal/sessions/${created.id}/input`).set('Content-Type', 'application/json')
-        .send({ data: `sleep 30 & echo $! > ${root}/.term-child.pid\n` }))
+        .send({ data: `sleep 30 & echo $! > ${root}/.term-child.pid.tmp && mv ${root}/.term-child.pid.tmp ${root}/.term-child.pid\n` }))
       await waitForMarker(path.join(root, '.term-child.pid'))
       childPid = Number(fs.readFileSync(path.join(root, '.term-child.pid'), 'utf-8').trim())
       expect(childPid).toBeGreaterThan(0) // the marker held a real pid
@@ -5979,7 +5979,7 @@ describe('terminal (/api/terminal/*)', () => {
       // A subshell that ignores SIGHUP and idles: SIGHUP alone cannot kill it,
       // so its death proves shutdown completed the SIGKILL escalation.
       await authedTerm(request(app).post(`/api/terminal/sessions/${created.id}/input`).set('Content-Type', 'application/json')
-        .send({ data: `(trap '' HUP; sleep 30) & echo $! > ${root}/.term-hup-child.pid\n` }))
+        .send({ data: `(trap '' HUP; sleep 30) & echo $! > ${root}/.term-hup-child.pid.tmp && mv ${root}/.term-hup-child.pid.tmp ${root}/.term-hup-child.pid\n` }))
       await waitForMarker(path.join(root, '.term-hup-child.pid'))
       childPid = Number(fs.readFileSync(path.join(root, '.term-hup-child.pid'), 'utf-8').trim())
       expect(childPid).toBeGreaterThan(0) // the marker held a real pid
