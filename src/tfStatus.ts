@@ -61,16 +61,15 @@ export function costNeedsApiKey(result: TfCostResult): boolean {
 export type DriftChange = { op: '+' | '~' | '-' | '-/+'; attr: string; from?: string; to?: string }
 export type DriftResource = { address: string; action: 'add' | 'update' | 'destroy' | 'replace' | 'read'; changes: DriftChange[] }
 // partial=true means the plan text contained constructs this parser does not
-// understand (unknown actions, unrecognized change lines): the breakdown is a
-// best-effort subset and the raw output must stay available for review.
-export type DriftDetails = { resources: DriftResource[]; planLine?: string; partial?: boolean }
+// understand (unknown actions, unrecognized change lines, unterminated strings):
+// the breakdown is a best-effort subset and the raw output must stay available
+// for review. outputChanges carries the "Changes to Outputs:" entries parsed on
+// their own so mixed plans keep every output change instead of dropping it.
+export type DriftDetails = { resources: DriftResource[]; planLine?: string; partial?: boolean; outputChanges?: DriftChange[] }
 
 // "  # aws_instance.web will be created" / "... must be replaced" /
 // "data.aws_ami.latest will be read" (a data-source read is not a change).
 const DRIFT_HEADER_RE = /^\s*#\s+(.+?)\s+(?:will be|must be)\s+(.+?)\s*$/
-// "      + ami = "ami-123"" / "      ~ tags["Name"] = {…}" (op char, attr, value).
-// The attribute may carry quoted map keys and nested paths: tags["Env"], a.b.c.
-const DRIFT_CHANGE_RE = /^\s*([+~-])\s+((?:[A-Za-z0-9_]+(?:\[[^\]]*\])?|\.[A-Za-z0-9_.[\]"']+)+)\s*=\s*(.*)$/
 // The resource declaration line restates the address; it is not an attribute.
 const RESOURCE_DECL_RE = /^\s*[+~-]\s*resource\b/
 const PLAN_LINE_RE = /^Plan:\s*\d+ to add/
@@ -98,16 +97,131 @@ function arrowIndexOutsideQuotes(value: string): number {
   return -1
 }
 
+function isSpaceChar(ch: string): boolean {
+  return ch === ' ' || ch === '\t'
+}
+
+// Characters allowed inside an attribute name: identifiers, dots and brackets of
+// nested paths plus the quotes of map keys (tags["Env"], metadata.0.owner).
+const ATTR_CHAR_RE = /[A-Za-z0-9_.[\]"']/
+
+function isAttrChar(ch: string): boolean {
+  return ATTR_CHAR_RE.test(ch)
+}
+
+// One plan line as seen by the parser: an attribute change ("+ ami = ..."), a
+// nested-block declaration ("+ capacity_reservation_specification {") or null
+// when the line carries no action prefix at all.
+type ScannedLine =
+  | { kind: 'change'; op: '+' | '~' | '-'; attr: string; value: string }
+  | { kind: 'block' }
+  | null
+
+// Hand-rolled linear scan of one change line — deliberately NOT a regex with
+// nested quantifiers: the old attribute pattern backtracked exponentially on
+// lines without "=" (a block declaration such as
+// "+ capacity_reservation_specification {" took seconds and froze rendering).
+// This scanner visits every character at most once. Quoted map keys and nested
+// paths keep working: brackets nest, and quotes may contain "=".
+function scanPlanLine(raw: string): ScannedLine {
+  const n = raw.length
+  let i = 0
+  while (i < n && isSpaceChar(raw[i])) i++
+  const op = raw[i]
+  if (op !== '+' && op !== '~' && op !== '-') return null
+  i++
+  while (i < n && isSpaceChar(raw[i])) i++
+  // Attribute name: identifier chars, dots, brackets and quoted map keys. A
+  // "=" outside brackets/quotes ends it; so does any character that cannot be
+  // part of a name (which also rejects lines like "+ some weird construct").
+  const attrStart = i
+  let bracketDepth = 0
+  let inQuote = false
+  while (i < n) {
+    const ch = raw[i]
+    if (inQuote) {
+      if (ch === '\\') i += 2 // escaped character inside the quoted key
+      else {
+        if (ch === '"') inQuote = false
+        i++
+      }
+      continue
+    }
+    if (ch === '"') {
+      inQuote = true
+      i++
+    } else if (ch === '[') {
+      bracketDepth++
+      i++
+    } else if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth--
+      i++
+    } else if ((ch === '=' && bracketDepth === 0) || !isAttrChar(ch)) {
+      break
+    } else {
+      i++
+    }
+  }
+  const attr = raw.slice(attrStart, i).trim()
+  if (attr === '') return null
+  // What follows the name decides the line kind: "{" opens a nested block,
+  // "=" starts an attribute change, anything else is not a plan line we know.
+  while (i < n && isSpaceChar(raw[i])) i++
+  const next = raw[i]
+  if (next === '{') return { kind: 'block' }
+  if (next !== '=') return null
+  i++
+  while (i < n && isSpaceChar(raw[i])) i++
+  return { kind: 'change', op: op as '+' | '~' | '-', attr, value: raw.slice(i).trim() }
+}
+
+// Counts the "{" and "}" that are structural — outside quoted strings, with
+// backslash escapes honored — so a value like '+ input = "}' cannot end the
+// resource block early and discard the attributes that follow it.
+// unterminated=true means the line ends inside a quote: an incomplete construct
+// the parser flags as partial instead of guessing about.
+function countStructuralBraces(raw: string): { opens: number; closes: number; unterminated: boolean } {
+  let opens = 0
+  let closes = 0
+  let inQuote = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (inQuote) {
+      if (ch === '\\') i++ // escaped character: skip the next one
+      else if (ch === '"') inQuote = false
+      continue
+    }
+    if (ch === '"') inQuote = true
+    else if (ch === '{') opens++
+    else if (ch === '}') closes++
+  }
+  return { opens, closes, unterminated: inQuote }
+}
+
+// Splits a scanned change value on its first arrow outside quoted strings.
+function toDriftChange(scanned: { op: '+' | '~' | '-'; attr: string; value: string }): DriftChange {
+  const arrow = arrowIndexOutsideQuotes(scanned.value)
+  return arrow === -1
+    ? { op: scanned.op, attr: scanned.attr, to: scanned.value }
+    : { op: scanned.op, attr: scanned.attr, from: scanned.value.slice(0, arrow), to: scanned.value.slice(arrow + 4) }
+}
+
 export function parseDriftDetails(output: string): DriftDetails {
   const resources: DriftResource[] = []
+  const outputChanges: DriftChange[] = []
   let current: DriftResource | null = null
   let planLine: string | undefined
   let partial = false
   // Brace depth inside the current resource block: attributes are only collected
   // while depth > 0, and a line closing back to depth 0 ends the block. Nested
   // blocks (ingress { … }, tags { … }) keep depth above zero so their closing
-  // braces do not prematurely end parsing.
+  // braces do not prematurely end parsing. Only structural braces count (see
+  // countStructuralBraces), so "}" inside a value cannot end a resource early.
   let depth = 0
+  // True between "Changes to Outputs:" and the next section boundary: those
+  // lines are parsed into outputChanges instead of being dropped or attached to
+  // the last resource.
+  let inOutputs = false
   for (const raw of stripAnsi(output).split('\n')) {
     const header = DRIFT_HEADER_RE.exec(raw)
     if (header !== null) {
@@ -124,6 +238,7 @@ export function parseDriftDetails(output: string): DriftDetails {
       if (action === null) partial = true
       current = { address: header[1].trim(), action: action ?? 'update', changes: [] }
       depth = 0
+      inOutputs = false
       resources.push(current)
       continue
     }
@@ -133,41 +248,49 @@ export function parseDriftDetails(output: string): DriftDetails {
     if (OUTPUT_SECTION_RE.test(trimmed)) {
       current = null
       depth = 0
+      inOutputs = true
       continue
     }
     if (planLine === undefined && PLAN_LINE_RE.test(trimmed)) {
       planLine = trimmed
       current = null
       depth = 0
+      inOutputs = false
+      continue
+    }
+    // Structural braces only: quotes and escapes are respected so a "}" inside
+    // a value does not end the resource block. An unterminated quote means an
+    // incomplete construct — flag it rather than guess.
+    const braces = countStructuralBraces(raw)
+    if (braces.unterminated) partial = true
+    if (inOutputs) {
+      // Output changes are parsed separately and kept, never silently dropped.
+      const scanned = scanPlanLine(raw)
+      if (scanned !== null && scanned.kind === 'change') outputChanges.push(toDriftChange(scanned))
+      else if (/^\s*[+~-]\s/.test(raw)) partial = true
       continue
     }
     if (current === null) continue
     // A line that closes the resource block ends attribute collection. Counting
     // first keeps nested closers (depth stays > 0) inside the same resource;
     // lines that only open blocks keep depth growing so their contents parse.
-    const opens = (raw.match(/\{/g) ?? []).length
-    const closes = (raw.match(/\}/g) ?? []).length
-    if (closes > 0 && depth + opens - closes <= 0 && depth > 0) {
+    if (braces.closes > 0 && depth + braces.opens - braces.closes <= 0 && depth > 0) {
       current = null
       depth = 0
       continue
     }
-    depth = Math.max(0, depth + opens - closes)
-    const change = DRIFT_CHANGE_RE.exec(raw)
-    if (change === null) {
+    depth = Math.max(0, depth + braces.opens - braces.closes)
+    const scanned = scanPlanLine(raw)
+    if (scanned === null || scanned.kind !== 'change') {
       // An op-prefixed line we cannot read is a construct this parser does not
       // support: flag the breakdown as partial rather than dropping it silently.
-      if (/^\s*[+~-]\s/.test(raw) && !RESOURCE_DECL_RE.test(raw)) partial = true
+      // Block declarations ("+ foo {") are understood structure, not changes.
+      if (scanned === null && /^\s*[+~-]\s/.test(raw) && !RESOURCE_DECL_RE.test(raw)) partial = true
       continue
     }
-    if (RESOURCE_DECL_RE.test(raw)) continue
-    const value = change[3].trim()
-    const arrow = arrowIndexOutsideQuotes(value)
-    current.changes.push(
-      arrow === -1
-        ? { op: change[1] as DriftChange['op'], attr: change[2], to: value }
-        : { op: change[1] as DriftChange['op'], attr: change[2], from: value.slice(0, arrow), to: value.slice(arrow + 4) },
-    )
+    current.changes.push(toDriftChange(scanned))
   }
-  return partial ? { resources, planLine, partial: true } : { resources, planLine }
+  const details: DriftDetails = { resources, planLine }
+  if (outputChanges.length > 0) details.outputChanges = outputChanges
+  return partial ? { ...details, partial: true } : details
 }

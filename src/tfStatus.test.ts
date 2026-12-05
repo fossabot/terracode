@@ -349,4 +349,115 @@ describe('parseDriftDetails', () => {
     ].join('\n')
     expect(parseDriftDetails(output).partial).toBeUndefined()
   })
+
+  it('treats op-prefixed nested block declarations as structure, not changes', () => {
+    const output = [
+      '  # aws_instance.web will be created',
+      '  + resource "aws_instance" "web" {',
+      '      + ebs_block_device {',
+      '          + volume_size = 8',
+      '        }',
+      '      + tags = { "Env" = "dev" }',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    // The block declaration line is understood structure: not an attribute and
+    // not an unsupported construct, so the breakdown stays complete.
+    expect(parsed.partial).toBeUndefined()
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '+', attr: 'volume_size', to: '8' },
+      { op: '+', attr: 'tags', to: '{ "Env" = "dev" }' },
+    ])
+  })
+
+  it('keeps attributes when values contain braces, escaped quotes and nested blocks', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      + input = "}"',
+      '      + note = "say \\"hi\\" }"',
+      '      ingress {',
+      '          + rule = "{ open }"',
+      '        }',
+      '      + after = "value"',
+      '    }',
+      '',
+      '  # aws_instance.next will be created',
+      '  + resource "aws_instance" "next" {',
+      '      + ami = "ami-2"',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBeUndefined()
+    expect(parsed.resources).toHaveLength(2)
+    // The "}" inside the values must not end the resource block: every attribute
+    // stays attached, including the ones that follow it.
+    expect(parsed.resources[0].changes).toEqual([
+      { op: '+', attr: 'input', to: '"}"' },
+      { op: '+', attr: 'note', to: '"say \\"hi\\" }"' },
+      { op: '+', attr: 'rule', to: '"{ open }"' },
+      { op: '+', attr: 'after', to: '"value"' },
+    ])
+    expect(parsed.resources[1].changes).toEqual([{ op: '+', attr: 'ami', to: '"ami-2"' }])
+  })
+
+  it('marks a line with an unterminated quote as partial but keeps the best-effort change', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      + broken = "unclosed value',
+      '    }',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBe(true)
+    expect(parsed.resources[0].changes).toEqual([{ op: '+', attr: 'broken', to: '"unclosed value' }])
+  })
+
+  it('parses output changes separately from resources in mixed plans', () => {
+    const output = [
+      '  # aws_instance.web will be updated in-place',
+      '  ~ resource "aws_instance" "web" {',
+      '      + ami = "ami-1"',
+      '    }',
+      '',
+      'Changes to Outputs:',
+      '  ~ bucket_name = "old" -> "new"',
+      '  + website_url = "https://example.com"',
+      '',
+      'Plan: 0 to add, 1 to change, 0 to destroy.',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources).toHaveLength(1)
+    expect(parsed.resources[0].changes).toEqual([{ op: '+', attr: 'ami', to: '"ami-1"' }])
+    // Output changes are kept, never dropped and never attached to a resource.
+    expect(parsed.outputChanges).toEqual([
+      { op: '~', attr: 'bucket_name', from: '"old"', to: '"new"' },
+      { op: '+', attr: 'website_url', to: '"https://example.com"' },
+    ])
+    expect(parsed.partial).toBeUndefined()
+  })
+
+  it('parses an output-only plan without resources', () => {
+    const output = [
+      'Changes to Outputs:',
+      '  ~ bucket_name = "old" -> "new"',
+      '',
+      'Plan: 0 to add, 0 to change, 0 to destroy.',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.resources).toHaveLength(0)
+    expect(parsed.outputChanges).toEqual([{ op: '~', attr: 'bucket_name', from: '"old"', to: '"new"' }])
+    expect(parsed.partial).toBeUndefined()
+  })
+
+  it('marks unrecognized lines inside the outputs section as partial', () => {
+    const output = [
+      'Changes to Outputs:',
+      '  ~ bucket_name = "old" -> "new"',
+      '  + some weird construct here',
+    ].join('\n')
+    const parsed = parseDriftDetails(output)
+    expect(parsed.partial).toBe(true)
+    expect(parsed.outputChanges).toEqual([{ op: '~', attr: 'bucket_name', from: '"old"', to: '"new"' }])
+  })
 })

@@ -1350,6 +1350,25 @@ body.tb-resizing .tb-resizer {
   font-weight: 600;
 }
 
+/* "Changes to Outputs" section of the drift breakdown: parsed separately from
+   resources so mixed plans keep every output change visible. */
+.tf-drift-outputs {
+  border-top: 1px solid var(--border);
+  padding: 0.4rem 0.6rem;
+}
+
+.tf-drift-outputs-title {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.tf-drift-outputs .tf-drift-changes {
+  margin-top: 0.2rem;
+  padding-left: 0.2em;
+}
+
 /* The find-bar buttons share the toolbar-button look, so they are folded into
    every rule below — including the dark-theme background overrides. */
 .tf-toolbar button,

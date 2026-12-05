@@ -4,7 +4,7 @@ import CloudLogin from './CloudLogin'
 import PlanGraph from './PlanGraph'
 import RegistryPanel from './RegistryPanel'
 import TfProjectPicker from './TfProjectPicker'
-import { costFailureDetail, costNeedsApiKey, driftOutcome, parseDriftDetails } from './tfStatus'
+import { costFailureDetail, costNeedsApiKey, driftOutcome, parseDriftDetails, type DriftChange } from './tfStatus'
 import {
   getTfCost,
   getTfCostAvailability,
@@ -266,6 +266,33 @@ const AnsiPre = memo(function AnsiPre({ text, className }: { text: string; class
   const html = useMemo(() => renderAnsiToHtml(text), [text])
   return <pre className={className} dangerouslySetInnerHTML={{ __html: html }} />
 })
+
+// One attribute-change row ("attr = to" or "from → to"), shared by the resource
+// breakdown and the output-changes section so both render identically.
+function DriftChangeList({ changes }: { changes: DriftChange[] }) {
+  return (
+    <ul className="tf-drift-changes">
+      {changes.map((c, i) => (
+        <li key={`${c.attr}-${i}`}>
+          <code>{c.attr}</code>
+          {c.from !== undefined ? (
+            <>
+              {' '}
+              <span className="tf-drift-from">{c.from}</span>
+              <span aria-hidden="true"> → </span>
+              <span className="tf-drift-to">{c.to}</span>
+            </>
+          ) : (
+            <>
+              {' = '}
+              <span className="tf-drift-to">{c.to}</span>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  )
+}
 
 const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplied, logOpen = false, onToggleLog, onOpenLog, findAvailable = false, findActive = false, onToggleFind, onToggleTerminal }: TerraformPanelProps): ReactElement => {
   const [running, setRunning] = useState<TfCommand | null>(null)
@@ -626,6 +653,10 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
   // Parsed breakdown of the last successful check's plan text (memoized: the
   // raw output only changes when a new check completes).
   const driftParsed = useMemo(() => parseDriftDetails(drift.output ?? ''), [drift.output])
+  // Output changes count as parsed content: an output-only plan is not "nothing
+  // parsed", so it never falls back to the clean-state message.
+  const hasOutputChanges = (driftParsed.outputChanges?.length ?? 0) > 0
+  const nothingParsed = driftParsed.resources.length === 0 && !hasOutputChanges
 
   // Periodic re-check while the panel is open (0 = off). The interval resets if
   // the remembered var file changes; checks never overlap.
@@ -1328,15 +1359,15 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
               ×
             </button>
           </div>
-          {drift.status === 'ok' && driftParsed.resources.length === 0 ? (
+          {drift.status === 'ok' && nothingParsed ? (
             <p className="tf-drift-details-ok">No changes detected — the configuration matches the cloud state.</p>
           ) : (
             <>
               {/* An empty or partially parsed breakdown does not prove the absence
                   of changes: say so and keep the raw plan output available. */}
-              {(driftParsed.resources.length === 0 || driftParsed.partial === true) && (
+              {(nothingParsed || driftParsed.partial === true) && (
                 <p className="tf-drift-details-incomplete">
-                  {driftParsed.resources.length === 0
+                  {nothingParsed
                     ? 'The check reported changes, but their details could not be parsed from the plan output.'
                     : 'Some of the plan output could not be parsed — the breakdown below may be incomplete.'}{' '}
                   The full output is shown underneath.
@@ -1353,32 +1384,20 @@ const TerraformPanel = ({ dirPath, projectDir = null, onLoadProject, onFmtApplie
                       <code className="tf-drift-address">{r.address}</code>
                       <span className="tf-drift-action-label">{DRIFT_ACTION_LABELS[r.action]}</span>
                     </div>
-                    {r.changes.length > 0 && (
-                      <ul className="tf-drift-changes">
-                        {r.changes.map((c, i) => (
-                          <li key={`${c.attr}-${i}`}>
-                            <code>{c.attr}</code>
-                            {c.from !== undefined ? (
-                              <>
-                                {' '}
-                                <span className="tf-drift-from">{c.from}</span>
-                                <span aria-hidden="true"> → </span>
-                                <span className="tf-drift-to">{c.to}</span>
-                              </>
-                            ) : (
-                              <>
-                                {' = '}
-                                <span className="tf-drift-to">{c.to}</span>
-                              </>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                    {r.changes.length > 0 && <DriftChangeList changes={r.changes} />}
                   </li>
                 ))}
               </ul>
-              {(driftParsed.resources.length === 0 || driftParsed.partial === true) && (
+              {/* Output changes are parsed separately so mixed plans keep every
+                  one of them; they never leak into a resource and never trigger
+                  the clean-state message. */}
+              {hasOutputChanges && (
+                <div className="tf-drift-outputs">
+                  <span className="tf-drift-outputs-title">Changes to Outputs</span>
+                  <DriftChangeList changes={driftParsed.outputChanges ?? []} />
+                </div>
+              )}
+              {(nothingParsed || driftParsed.partial === true) && (
                 <details className="tf-drift-raw">
                   <summary>Raw plan output</summary>
                   <pre>{drift.output}</pre>
