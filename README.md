@@ -1,4 +1,6 @@
 # TerraCode — Community Edition
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpaduartesre%2Fterracode.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpaduartesre%2Fterracode?ref=badge_shield)
+
 
 [Português (Brasil)](README.pt-BR.md) · [GitHub](https://github.com/paduartesre/terracode) · [Project website](https://terracodeiac.com) · [Contact](https://terracodeiac.com/#contact)
 
@@ -220,3 +222,6 @@ The Community Edition is intended for local use. Enterprise SaaS, pipeline provi
 Copyright (c) 2026 Pedro Duarte. TerraCode is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`), without warranty. Preserve applicable copyright and license notices when redistributing. Commercial use is permitted under the license; it does not require contributions to be submitted to this repository.
 
 Redistributed covered versions must provide their corresponding source under the license. Modified versions used for interaction over a network must offer their corresponding source to those users as specified in section 13. Executable releases must provide access to their matching source and build instructions. Third-party components retain their own licenses.
+
+
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpaduartesre%2Fterracode.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpaduartesre%2Fterracode?ref=badge_large)
