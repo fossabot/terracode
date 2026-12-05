@@ -5637,8 +5637,11 @@ describe('terminal (/api/terminal/*)', () => {
       const input = await authedTerm(request(app).post(`/api/terminal/sessions/${created.body.id}/input`).set('Content-Type', 'application/json').send({ data: 'echo tc-smoke-42\n' }))
       expect(input.status).toBe(200)
       expect(input.body.ok).toBe(true)
-      const data = await stream.waitFrame('data')
-      expect(data.text).toContain('tc-smoke-42')
+      // The prompt may arrive first and command output may span several frames.
+      await vi.waitFor(() => {
+        const text = stream.frames.filter(frame => frame.type === 'data').map(frame => frame.text).join('')
+        expect(text).toContain('tc-smoke-42')
+      }, { timeout: 5000 })
     } finally {
       stream.close()
     }
